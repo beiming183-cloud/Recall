@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>io.github.beiming183-cloud.Recall</string>
+<key>CFBundleName</key><string>Recall</string>
+<key>CFBundleDisplayName</key><string>Recall</string>
+<key>CFBundleExecutable</key><string>Shelf</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>13</string>
+<key>CFBundleShortVersionString</key><string>0.4.3</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>CFBundleDocumentTypes</key>
+<array>
+<dict><key>CFBundleTypeName</key><string>复习资料 HTML</string><key>LSItemContentTypes</key><array><string>public.html</string></array><key>LSHandlerRank</key><string>Alternate</string></dict>
+<dict><key>CFBundleTypeName</key><string>复习资料 PDF</string><key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array><key>LSHandlerRank</key><string>Alternate</string></dict>
+<dict><key>CFBundleTypeName</key><string>复习资料 Word</string><key>LSItemContentTypes</key><array><string>org.openxmlformats.wordprocessingml.document</string></array><key>LSHandlerRank</key><string>Alternate</string></dict>
+</array>
+</dict></plist>

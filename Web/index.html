@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <title>Recall</title>
+  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="reading.css" />
+  <link rel="stylesheet" href="workspace.css" />
+  <body>
+    <div id="home">
+      <header>
+        <div class="brand"><img src="icon.png" alt="" />Recall</div>
+        <nav id="nav"></nav>
+        <div class="grow"></div>
+        <label class="search"
+          ><i data-icon="search"></i
+          ><input
+            type="search"
+            id="search"
+            placeholder="搜索资料、笔记、标签"
+            title="搜索资料、笔记、标签（按 / 或 ⌘F 快速聚焦）"
+            aria-label="搜索资料、笔记、标签"
+        /></label>
+        <button
+          id="homeTheme"
+          title="切换外观：日间纯白 / 护眼羊皮纸 / 夜间暗色"
+          aria-label="切换阅读外观"
+        >
+          <i data-icon="sun"></i>
+        </button>
+        <button id="trash" title="回收站" aria-label="回收站">
+          <i data-icon="trash-2"></i>
+        </button>
+        <button
+          id="bindings"
+          title="自定义标注快捷键"
+          aria-label="自定义标注快捷键"
+        >
+          <i data-icon="keyboard"></i>
+        </button>
+        <button id="folder" title="打开本地资料库" aria-label="打开本地资料库">
+          <i data-icon="folder-open"></i>
+        </button>
+        <button class="primary" id="add">
+          <i data-icon="plus"></i>导入资料
+        </button>
+      </header>
+      <main>
+        <div id="shelf"></div>
+      </main>
+    </div>
+    <div id="reader" hidden>
+      <header>
+        <button id="back" title="返回书架">
+          <i data-icon="chevron-left"></i>书架
+        </button>
+        <button id="outline" hidden aria-expanded="false" title="目录">
+          <i data-icon="panel-left"></i>目录
+        </button>
+        <button id="returnPoint" hidden title="返回跳转前的位置 ⌘[" aria-label="返回跳转前的位置"><i data-icon="arrow-left"></i></button>
+        <button class="onlyPDF" id="goBack" title="返回跳转前的位置 ⌘[">
+          <i data-icon="arrow-left"></i>
+        </button>
+        <button class="onlyPDF" id="goForward" title="前进 ⌘]">
+          <i data-icon="arrow-right"></i>
+        </button>
+        <span id="docTitle"></span><span class="grow"></span
+        ><small id="status"></small>
+        <button id="find" title="查找文字 ⌘F" aria-label="查找文字">
+          <i data-icon="search"></i>
+        </button>
+        <button id="conceal" title="暂时隐藏标注" aria-label="暂时隐藏标注" aria-pressed="false"><i data-icon="eye"></i></button>
+        <button id="cloze" title="遮挡重点背诵（点击遮挡处揭晓）" aria-label="遮挡重点背诵" aria-pressed="false"><i data-icon="graduation-cap"></i><span>遮挡背诵</span></button>
+        <span id="clozeActions" hidden role="group" aria-label="遮挡背诵一键开关"><button id="clozeRevealAll" title="一键全部打开（通读记忆）" aria-label="全部打开"><i data-icon="eye"></i><span>全部打开</span></button><button id="clozeHideAll" title="一键全部盖上（逐条自测）" aria-label="全部盖上"><i data-icon="eye-off"></i><span>全部盖上</span></button><button id="clozeColorBtn" title="遮挡专用色（点击切换）" aria-label="切换遮挡专用色"><span class="cloze-dot"></span></button></span>
+        <button id="readerTheme" title="切换外观：日间纯白 / 护眼羊皮纸 / 夜间暗色" aria-label="切换阅读外观"><i data-icon="sun"></i></button>
+        <button
+          id="readerKeys"
+          title="自定义标注快捷键"
+          aria-label="自定义标注快捷键"
+        >
+          <i data-icon="keyboard"></i>
+        </button>
+        <button id="share" title="导出 PDF、HTML 或笔记" aria-label="导出">
+          <i data-icon="download"></i>导出
+        </button>
+        <button id="quick"><i data-icon="notebook-pen"></i>记一笔</button>
+        <button id="panel">
+          <i data-icon="panel-right"></i><span id="noteCount">笔记</span>
+        </button>
+      </header>
+      <nav id="tabsBar" hidden></nav>
+      <div id="desk">
+        <section id="toc" hidden>
+          <div id="lookup">
+            <input
+              type="search"
+              placeholder="查找 PDF 文字"
+              id="findText"
+              aria-label="查找 PDF 文字"
+            /><span id="findCount" aria-live="polite" hidden></span><button id="findPrev" title="上一处 ⇧⌘G">
+              <i data-icon="chevron-up"></i></button
+            ><button id="findNext" title="下一处 ⌘G">
+              <i data-icon="chevron-down"></i>
+            </button>
+          </div>
+          <h2>目录</h2>
+          <div id="chapters"></div>
+        </section>
+        <div id="paper"></div>
+        <div
+          id="htmlFind"
+          class="onlyHTML"
+          hidden
+          role="search"
+          aria-label="查找页面文字"
+        >
+          <input
+            type="search"
+            id="htmlFindText"
+            placeholder="查找页面文字"
+            aria-label="查找页面文字"
+          /><span id="htmlFindCount" aria-live="polite" hidden></span
+          ><button
+            type="button"
+            id="htmlFindPrev"
+            title="上一处 ⇧⌘G"
+            aria-label="上一处"
+          >
+            <i data-icon="chevron-up"></i></button
+          ><button
+            type="button"
+            id="htmlFindNext"
+            title="下一处 ⌘G"
+            aria-label="下一处"
+          >
+            <i data-icon="chevron-down"></i></button
+          ><button
+            type="button"
+            id="htmlFindClose"
+            title="关闭查找 Esc"
+            aria-label="关闭查找"
+          >
+            <i data-icon="x"></i>
+          </button>
+        </div>
+        <button
+          type="button"
+          id="jumpBack"
+          class="jumpBackPill"
+          hidden
+          title="返回跳转前的位置 ⌘["
+        >
+          <i data-icon="corner-up-left"></i><span id="jumpBackText">返回原处</span>
+        </button>
+        <section id="notes" hidden></section>
+      </div>
+      <div id="toolBarSub" hidden role="toolbar" aria-label="工具选项"></div>
+      <div id="tools" role="toolbar" aria-label="标注工具">
+        <button id="undo" title="撤销标注 ⌘Z">
+          <i data-icon="undo-2"></i>
+        </button>
+        <button id="redo" title="重做标注 ⇧⌘Z">
+          <i data-icon="redo-2"></i>
+        </button>
+        <em></em>
+        <button data-tool="select" title="退出连续标注 Esc">
+          <i data-icon="mouse-pointer-2"></i>选择
+        </button>
+        <button
+          data-tool="box"
+          title="用鼠标拖出矩形标记或截图记笔记（普通模式下也可按住 ⌥ Option 拖动框选）"
+        >
+          <i data-icon="rectangle-horizontal"></i><span>框选</span>
+        </button>
+        <button
+          id="mark"
+          data-tool="highlight"
+          title="选中文字后划重点，或点击开启连续高亮"
+        >
+          <i data-icon="highlighter"></i>划重点
+        </button>
+        <div id="colors"></div>
+        <em></em>
+        <button
+          type="button"
+          id="moreTools"
+          title="收起或展开扩展标注工具"
+          aria-label="扩展标注工具"
+          aria-expanded="true"
+        >
+          <i data-icon="sliders-horizontal"></i>
+        </button>
+        <div class="toolExtra" id="toolExtra">
+          <button data-tool="bold" class="onlyHTML" title="加粗选中文字" aria-label="加粗">
+            <i data-icon="bold"></i>
+          </button>
+          <button data-tool="underline" title="下划线" aria-label="下划线">
+            <i data-icon="underline"></i>
+          </button>
+          <button data-tool="strike" title="删除线" aria-label="删除线">
+            <i data-icon="strikethrough"></i>
+          </button>
+          <button data-tool="textbox" title="在正文或 PDF 页面上点击放置文本框" aria-label="文本框">
+            <i data-icon="text-cursor-input"></i><span class="toolLabel">文本框</span>
+          </button>
+          <button data-tool="symbol-star" title="在页面放置重点星标 ★" aria-label="重点星标">
+            <span aria-hidden="true">★</span><span class="symbol-label">重点</span>
+          </button>
+          <button data-tool="symbol-question" title="在页面连续放置存疑问号 ？（Esc 退出）" aria-label="存疑问号">
+            <span aria-hidden="true">？</span><span class="symbol-label">存疑</span>
+          </button>
+          <button data-tool="symbol-custom" title="放置自定义符号标记（Esc 退出）" aria-label="自定义符号">
+            <span id="customSymGlyph" aria-hidden="true">！</span><span class="symbol-label">符号</span>
+          </button>
+          <button data-tool="ink" title="按住拖动画线或手写" aria-label="手写">
+            <span aria-hidden="true">✎</span><span class="symbol-label">手写</span>
+          </button>
+          <button data-tool="erase" title="点按标注取消样式，保留笔记" aria-label="橡皮擦">
+            <img src="eraser.svg" width="21" height="21" alt="" /><span class="toolLabel">橡皮擦</span>
+          </button>
+        </div>
+        <span class="grow"></span>
+        <small id="tip"></small>
+        <button id="write" hidden><i data-icon="notebook-pen"></i>批注</button>
+        <div class="onlyHTML fontControls">
+          <button id="fontDown" title="减小正文字号">A−</button>
+          <button id="fontSize" title="还原字号">字号</button>
+          <button id="fontUp" title="增大正文字号">A+</button>
+        </div>
+      </div>
+      <div id="bottom">
+        <button
+          id="collapse"
+          aria-controls="tools"
+          aria-expanded="true"
+          title="收起标注工具栏"
+        >
+          标注
+        </button>
+        <div class="onlyPDF">
+          <button id="prev" title="上一页">
+            <i data-icon="chevron-left"></i>
+          </button>
+          <input type="number" id="number" min="1" aria-label="当前页" />
+          <span id="total"></span>
+          <button id="next" title="下一页">
+            <i data-icon="chevron-right"></i>
+          </button>
+          <select id="layout" aria-label="页面布局">
+            <option value="flow">连续阅读</option>
+            <option value="single">单页</option>
+            <option value="two">双页连续</option>
+          </select>
+          <button id="fitWidth" title="适合宽度">
+            <i data-icon="move-horizontal"></i>适合宽度
+          </button>
+          <button id="fitPage" title="适合整页">
+            <i data-icon="scan"></i>整页
+          </button>
+        </div>
+        <div class="onlyHTML htmlPos" aria-live="polite">
+          <button id="htmlPrev" title="上一页（上一屏）">
+            <i data-icon="chevron-left"></i>
+          </button>
+          <span id="htmlPage" title="当前估算页数">第 1 / 1 页</span>
+          <button id="htmlNext" title="下一页（下一屏）">
+            <i data-icon="chevron-right"></i>
+          </button>
+          <span id="htmlPct" title="当前阅读进度">0%</span>
+        </div>
+        <span class="grow"></span>
+        <button id="less" title="缩小 ⌘−"><i data-icon="minus"></i></button>
+        <input
+          type="range"
+          id="zoom"
+          min="0"
+          max="1000"
+          value="350"
+          aria-label="页面缩放"
+        />
+        <button id="more" title="放大 ⌘+"><i data-icon="plus"></i></button>
+        <input
+          id="percent"
+          value="100%"
+          title="输入缩放比例，双击还原"
+          aria-label="缩放比例"
+        />
+      </div>
+    </div>
+    <div id="bubble" role="toolbar" aria-label="选区操作" hidden></div>
+    <dialog id="modal">
+      <form id="form">
+        <h2 id="heading"></h2>
+        <div id="fields"></div>
+        <footer>
+          <button type="button" id="cancel">取消</button
+          ><button id="ok" class="primary">保存</button>
+        </footer>
+      </form>
+    </dialog>
+    <div id="shotViewer" hidden role="dialog" aria-label="截图预览">
+      <img id="shotViewerImg" alt="笔记截图预览" />
+    </div>
+    <div id="message" role="status" hidden></div>
+    <script src="purify.min.js"></script>
+    <script src="icons.js"></script>
+    <script src="math.js"></script>
+    <script src="library.js" defer></script>
+    <script src="workspace.js" defer></script>
+    <script src="app.js" defer></script>
+    <script src="tools.js" defer></script>
+    <script src="pdf.js"></script>
+    <script src="course.js"></script>
+    <script src="reader.js"></script>
+  </body>
+</html>

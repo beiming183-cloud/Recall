@@ -1,0 +1,810 @@
+import Cocoa
+@preconcurrency import WebKit
+import PDFKit
+import CryptoKit
+import UniformTypeIdentifiers
+
+typealias Dict = [String:Any]
+let fm = FileManager.default
+let res = Bundle.main.resourceURL!
+#if VERIFY
+let courseFixture=ProcessInfo.processInfo.environment["COURSE_HTML"]
+let root = URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent(courseFixture == nil ? "build/test-library" : "build/course-library")
+#else
+let root = fm.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("RecallReader")
+#endif
+let store = root.appendingPathComponent("library.json")
+let progressFile=root.appendingPathComponent("progress.json")
+let books = root.appendingPathComponent("Books")
+let shots = root.appendingPathComponent("Shots")
+let names = ["材料工程基础例题复习册.html","高级英语听力练习.html","高级英语听力题册.pdf"]
+func fail(_ msg:String)->NSError { NSError(domain:"Shelf",code:1,userInfo:[NSLocalizedDescriptionKey:msg]) }
+func digest(_ bytes:Data)->String { SHA256.hash(data:bytes).map{String(format:"%02x",$0)}.joined() }
+func shotURL(_ name:String) throws -> URL {
+    guard name.range(of:"^[a-f0-9]{64}\\.png$",options:.regularExpression) != nil else { throw fail("截图编号无效") }
+    return shots.appendingPathComponent(name)
+}
+func storeShotData(_ raw:Data) throws -> Dict {
+    guard let srcRep=NSBitmapImageRep(data:raw) ?? NSImage(data:raw)?.tiffRepresentation.flatMap({NSBitmapImageRep(data:$0)}) else {
+        throw fail("无法解析图片格式")
+    }
+    let w=srcRep.pixelsWide, h=srcRep.pixelsHigh
+    guard w>0 && h>0 else { throw fail("图片尺寸无效") }
+    let maxSide=1400
+    let outPNG:Data
+    if max(w,h) <= maxSide, let direct=srcRep.representation(using:.png,properties:[:]) {
+        outPNG=direct
+    } else {
+        let ratio=Double(maxSide)/Double(max(w,h))
+        let nw=max(1,Int(round(Double(w)*ratio))), nh=max(1,Int(round(Double(h)*ratio)))
+        guard let dst=NSBitmapImageRep(
+            bitmapDataPlanes:nil,pixelsWide:nw,pixelsHigh:nh,
+            bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,
+            colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0
+        ), let ctx=NSGraphicsContext(bitmapImageRep:dst) else { throw fail("无法缩放截图") }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current=ctx
+        ctx.imageInterpolation = .high
+        srcRep.draw(in:NSRect(x:0,y:0,width:nw,height:nh))
+        NSGraphicsContext.restoreGraphicsState()
+        guard let encoded=dst.representation(using:.png,properties:[:]) else { throw fail("无法编码截图") }
+        outPNG=encoded
+    }
+    try fm.createDirectory(at:shots,withIntermediateDirectories:true)
+    let file=digest(outPNG)+".png"
+    let dst=try shotURL(file)
+    if !fm.fileExists(atPath:dst.path) { try outPNG.write(to:dst,options:.atomic) }
+    return ["file":file,"dataURL":"data:image/png;base64,"+outPNG.base64EncodedString()]
+}
+func source(_ id:String) throws ->URL {
+    guard id.range(of:"^[a-f0-9]{64}$",options:.regularExpression) != nil else { throw fail("资料编号无效") }
+    return books.appendingPathComponent(id)
+}
+let docxContentType = UTType(filenameExtension: "docx") ?? UTType("org.openxmlformats.wordprocessingml.document") ?? .data
+enum ListeningPack {
+    private static let csp = Data("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; media-src data:; img-src data:\">".utf8)
+    private static let bankTag = Data("<script id=\"bank\" type=\"application/json\">".utf8)
+    private static let textsTag = Data("<script id=\"texts\" type=\"application/json\">".utf8)
+    private static let audioSrcOld = "audio.src='data:audio/mpeg;base64,'+$('m'+clip).textContent;audio.load();updateTime()"
+    private static let playOld = "function play(){audio.play()"
+    private static let gradeOld = "save();menu();showText();draw();window.scrollTo(0,0)"
+    private static let doneOld = "(done?'disabled':'')"
+    private static let getOld = "localStorage.getItem(storageKey)"
+    private static let setOld = "localStorage.setItem(storageKey,JSON.stringify(s))"
+    private static let tailMarkers: [Data] = [
+        Data(audioSrcOld.utf8), Data(playOld.utf8), Data(gradeOld.utf8),
+        Data(doneOld.utf8), Data(getOld.utf8), Data(setOld.utf8)
+    ]
+
+    static func isListeningPack(_ bytes: Data) -> Bool {
+        guard bytes.count >= 2000 else { return false }
+        let headEnd = bytes.index(bytes.startIndex, offsetBy: min(bytes.count, 16_384))
+        guard bytes.range(of: csp, in: bytes.startIndex..<headEnd) != nil else { return false }
+        let tailStart = bytes.index(bytes.endIndex, offsetBy: -min(bytes.count, 32_768))
+        for marker in tailMarkers {
+            if bytes.range(of: marker, in: tailStart..<bytes.endIndex) == nil { return false }
+        }
+        let metaEnd = bytes.index(bytes.startIndex, offsetBy: min(bytes.count, 2_000_000))
+        return bytes.range(of: bankTag, in: bytes.startIndex..<metaEnd) != nil &&
+               bytes.range(of: textsTag, in: bytes.startIndex..<metaEnd) != nil
+    }
+
+    static func prepare(_ bytes: Data) -> (html: String, tracks: [String: [Int]])? {
+        guard isListeningPack(bytes) else { return nil }
+        let closeBytes: [UInt8] = Array("</script>".utf8)
+        let openBytes: [UInt8] = Array("<script".utf8)
+        var stripped = Data()
+        stripped.reserveCapacity(min(bytes.count, 512_000))
+        var tracks: [String: [Int]] = [:]
+        bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Void in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            let rawBase = UnsafeRawPointer(base)
+            let n = raw.count
+            var cursor = 0
+            var pos = 0
+            while pos < n {
+                guard let hit = memchr(base + pos, 0x3C, n - pos) else { break }
+                let tagStart = rawBase.distance(to: UnsafeRawPointer(hit))
+                if tagStart + openBytes.count <= n && memcmp(base + tagStart, openBytes, openBytes.count) == 0 {
+                    guard let gt = memchr(base + tagStart, 0x3E, n - tagStart) else { break }
+                    let tagEnd = rawBase.distance(to: UnsafeRawPointer(gt))
+                    let header = String(decoding: UnsafeBufferPointer(start: base + tagStart, count: tagEnd - tagStart + 1), as: UTF8.self)
+                    if let r = header.range(of: #"id="m([0-9-]+)""#, options: .regularExpression) {
+                        let bodyStart = tagEnd + 1
+                        if bodyStart < n, let nextLt = memchr(base + bodyStart, 0x3C, n - bodyStart) {
+                            let bodyEnd = rawBase.distance(to: UnsafeRawPointer(nextLt))
+                            if bodyEnd > bodyStart && bodyEnd + closeBytes.count <= n &&
+                               memcmp(base + bodyEnd, closeBytes, closeBytes.count) == 0 {
+                                let clipId = String(header[r].dropFirst(5).dropLast(1))
+                                tracks[clipId] = [bodyStart, bodyEnd - bodyStart]
+                                if tagStart > cursor {
+                                    stripped.append(base + cursor, count: tagStart - cursor)
+                                }
+                                cursor = bodyEnd + closeBytes.count
+                                pos = cursor
+                                continue
+                            }
+                        }
+                    }
+                    pos = tagEnd + 1
+                } else {
+                    pos = tagStart + 1
+                }
+            }
+            if cursor < n { stripped.append(base + cursor, count: n - cursor) }
+        }
+        guard !tracks.isEmpty, var html = String(data: stripped, encoding: .utf8) else { return nil }
+        let patches: [(String, String)] = [
+            (audioSrcOld, """
+audio.removeAttribute('src');audio.load();updateTime();
+ const requested=clip;
+ parent.studyAudio(clip).then(src=>{
+ if(clip!==requested)return;
+ audio.src=src;audio.load();audio.playbackRate=+s.rate;updateTime()
+ }).catch(()=>msg('音频未能加载，请重新打开练习。'))
+"""),
+            (playOld, """
+function play(){
+ if(!audio.hasAttribute("src")){const id=clip; audio.addEventListener('loadedmetadata',()=>{if(clip===id)play()},{once:true});return}
+ audio.play()
+"""),
+            (gradeOld, "save();menu();draw();window.scrollTo(0,0)"),
+            (doneOld, "(done?'aria-disabled=\"true\"':'')")
+        ]
+        for (old, new) in patches {
+            guard let first = html.range(of: old),
+                  html.range(of: old, range: first.upperBound..<html.endIndex) == nil else { return nil }
+            html.replaceSubrange(first, with: new)
+        }
+        return (html, tracks)
+    }
+}
+func add(_ url:URL) throws -> Dict {
+    let ext = url.pathExtension.lowercased()
+    let pdf = ext == "pdf"
+    let bytes: Data
+    var kind = pdf ? "pdf" : "html"
+    if ext == "docx" {
+        bytes = try convertDocxToHTML(url)
+    } else {
+        bytes = try Data(contentsOf:url,options:.mappedIfSafe)
+        if pdf {
+            guard let file=PDFDocument(data:bytes), !file.isLocked, file.pageCount>0 else { throw fail("请使用未加密、可打开的 PDF。") }
+        } else {
+            guard String(data:bytes,encoding:.utf8) != nil else { throw fail("请使用 UTF-8 编码的 HTML。") }
+            if ListeningPack.isListeningPack(bytes) { kind = "audio" }
+        }
+    }
+    let id = digest(bytes), dst = try source(id)
+    if !fm.fileExists(atPath:dst.path){try bytes.write(to:dst,options:.atomic)}
+    return ["id":id,"title":url.deletingPathExtension().lastPathComponent,"kind":kind,"course":"其他资料"]
+}
+class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WKNavigationDelegate, NSWindowDelegate {
+    var web:WKWebView!
+    var win:NSWindow!
+    let viewer=StudyPDF(frame:.zero)
+    let storage=DispatchQueue(label:"local.review.shelf.data",qos:.userInitiated)
+    lazy var manifest=(try? JSONSerialization.jsonObject(with:Data(contentsOf:res.appendingPathComponent("manifest.json")))) as? [String:String] ?? [:]
+    lazy var offsets=(try? JSONSerialization.jsonObject(with:Data(contentsOf:res.appendingPathComponent("tracks.json")))) as? [String:[Int]] ?? [:]
+    var dynamicTracks:[String:[String:[Int]]]=[:]
+    var htmlCache=NSCache<NSString,NSString>()
+    func emit(_ kind:String,_ value:Dict){
+        web.callAsyncJavaScript("window.nativeAction?.(kind, data)",arguments:["kind":kind,"data":value],in:nil,in:.page,completionHandler:nil)
+    }
+    var modTracker=ModifierTapTracker()
+    var boundKeys=Set<String>()
+    var toolKeys=Set<String>()
+    var recordingKeys=false
+    private static let keyCodeNames:[Int:String]=[
+        0:"A",1:"S",2:"D",3:"F",4:"H",5:"G",6:"Z",7:"X",8:"C",9:"V",
+        11:"B",12:"Q",13:"W",14:"E",15:"R",16:"Y",17:"T",
+        18:"1",19:"2",20:"3",21:"4",22:"6",23:"5",24:"=",25:"9",26:"7",27:"-",28:"8",29:"0",
+        30:"]",31:"O",32:"U",33:"[",34:"I",35:"P",37:"L",38:"J",39:"'",40:"K",41:";",42:"\\",43:",",44:"/",45:"N",46:"M",47:".",
+        48:"Tab",49:"Space",50:"`",
+        82:"Num0",83:"Num1",84:"Num2",85:"Num3",86:"Num4",87:"Num5",88:"Num6",89:"Num7",91:"Num8",92:"Num9",
+        96:"F5",97:"F6",98:"F7",99:"F3",100:"F8",101:"F9",103:"F11",109:"F10",111:"F12",118:"F4",120:"F2",122:"F1"
+    ]
+    func keySpec(from e:NSEvent)->String?{
+        guard let primary=Self.keyCodeNames[Int(e.keyCode)] else { return nil }
+        let mods=e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        var parts:[String]=[]
+        if mods.contains(.control) { parts.append("Control") }
+        if mods.contains(.option) { parts.append("Option") }
+        if mods.contains(.shift) { parts.append("Shift") }
+        if mods.contains(.command) { parts.append("Command") }
+        parts.append(primary)
+        return parts.joined(separator:"+")
+    }
+    func windowDidBecomeKey(_ n:Notification){if ready{emit("readingActive",["active":true])}}
+    func windowDidResignKey(_ n:Notification){viewer.commitInlineEdit();viewer.cancelTextDrag();viewer.cancelGesture();modTracker.reset();if ready{emit("readingActive",["active":false])}}
+    func event(_ e:NSEvent)->Bool{
+        let mods=e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let sigScroll = e.type == .scrollWheel && e.momentumPhase.isEmpty && (e.phase == [] || e.phase == .began || e.phase == .changed) && (abs(e.scrollingDeltaX) > 1.5 || abs(e.scrollingDeltaY) > 1.5)
+        if let modKey = modTracker.handle(type: e.type, modifierFlags: e.modifierFlags, boxActive: viewer.startBox != nil, significantScroll: sigScroll) {
+            let blocked = !recordingKeys && !viewer.isHidden && (viewer.isEditingText || win.firstResponder is NSText)
+            if !blocked {
+                if !recordingKeys && !viewer.isHidden { viewer.flushSelectionIfNeeded() }
+                emit("modifier", ["key": modKey])
+            }
+        }
+        if e.type == .keyDown {
+            let key=e.charactersIgnoringModifiers?.lowercased() ?? ""
+            if recordingKeys {
+                if !e.isARepeat {
+                    if e.keyCode == 53 { emit("recordKey",["key":"Escape"]); return true }
+                    if mods.contains(.command), let spec=keySpec(from:e) {
+                        if spec == "Command+Q" { return false }
+                        emit("recordKey",["key":spec]); return true
+                    }
+                }
+                return false
+            }
+            if !e.isARepeat, let spec=keySpec(from:e) {
+                let inPDF = (win.firstResponder as? NSView).map { $0 === viewer || $0.isDescendant(of: viewer) } ?? false
+                if !viewer.isHidden, !viewer.isEditingText, !(win.firstResponder is NSText), inPDF {
+                    if boundKeys.contains(spec), (!viewer.bubble.isHidden || viewer.hasActiveSelection) {
+                        viewer.flushSelectionIfNeeded()
+                        emit("modifier",["key":spec]); return true
+                    }
+                    if toolKeys.contains(spec) {
+                        emit("modifier",["key":spec]); return true
+                    }
+                }
+                if viewer.isHidden, boundKeys.contains(spec), mods.contains(.command), !["Command+B","Command+U"].contains(spec) {
+                    emit("modifier",["key":spec]); return true
+                }
+            }
+            if mods.contains(.command) && ["+","=","-","0"].contains(key) {
+                emit("zoomKey",["key":key]);return true
+            }
+            // Tab switching: Ctrl+Tab / Ctrl+Shift+Tab or Shift+Cmd+[ / Shift+Cmd+]
+            if (e.keyCode == 48 && mods.contains(.control) && !mods.contains(.command) && !mods.contains(.option)) ||
+               (mods.contains(.command) && mods.contains(.shift) && !mods.contains(.control) && !mods.contains(.option) && (e.keyCode == 33 || e.keyCode == 30)) {
+                let prev = (e.keyCode == 48 && mods.contains(.shift)) || e.keyCode == 33
+                emit("tabStep",["prev":prev])
+                return true
+            }
+            if mods.contains(.command),viewer.isHidden,["[","f","g"].contains(key) {
+                if key=="[" { emit("htmlBack",[:]) }
+                else if key=="f" { emit("htmlFind",["open":true]) }
+                else if key=="g" { emit("htmlFind",["step":true,"shift":mods.contains(.shift)]) }
+                return true
+            }
+            if mods.contains(.command),!viewer.isHidden,["[","]","f","g"].contains(key){
+                if key=="f" {
+                    win.makeFirstResponder(web)
+                    emit("pdfKey",["key":"f"])
+                } else if key=="g" {
+                    emit("pdfKey",["key":"g","shift":mods.contains(.shift)])
+                } else {
+                    emit("pdfKey",["key":key])
+                }
+                return true
+            }
+            if e.keyCode==53 {
+                if viewer.isEditingText { viewer.commitInlineEdit(); return true }
+                viewer.cancelTextDrag();viewer.cancelGesture();emit("escape",[:])
+            }
+            if mods.contains(.command),key=="z",!viewer.isHidden,let target=win.firstResponder as? NSView,target.isDescendant(of:viewer) || target===viewer {
+                if viewer.isEditingText || target is NSTextView { return false }
+                emit("history",["redo":mods.contains(.shift)]);return true
+            }
+            let inPDFView = (win.firstResponder as? NSView).map { $0 === viewer || $0.isDescendant(of: viewer) } ?? false
+            if !viewer.isHidden, !viewer.isEditingText, !(win.firstResponder is NSText), inPDFView {
+                if viewer.handleNavigationKey(e.keyCode, mods: mods) { return true }
+            }
+        }
+        guard [.leftMouseDown,.leftMouseDragged,.leftMouseUp,.magnify,.scrollWheel].contains(e.type) else{return false}
+        let point=viewer.convert(e.locationInWindow,from:nil)
+        let inside = !viewer.isHidden && viewer.bounds.contains(point)
+        if !viewer.isHidden {
+            if viewer.isEditingText {
+                if viewer.draggingInline || (viewer.editorContains(e.locationInWindow) && [.leftMouseDown,.leftMouseDragged,.leftMouseUp].contains(e.type)) {
+                    return false
+                }
+                if e.type == .leftMouseDown || e.type == .magnify || e.type == .scrollWheel {
+                    viewer.commitInlineEdit()
+                }
+            }
+            if e.type == .leftMouseDown && !viewer.bubble.isHidden && viewer.bubble.frame.contains(point) {return false}
+            if e.type == .leftMouseDown || (e.type == .scrollWheel && !mods.contains(.command)){viewer.endPreview(instant:true)}
+            switch e.type {
+            case .leftMouseDown where inside:
+                if !viewer.isEditingText, let responder = win.firstResponder as? NSView, responder.isDescendant(of: web) || responder === web {
+                    emit("blurInput", [:])
+                    win.makeFirstResponder(viewer)
+                }
+                if viewer.styleMode == "select" { viewer.bubble.isHidden = true }
+                if viewer.styleMode.hasPrefix("symbol-") || ["box","textbox","ink","erase"].contains(viewer.styleMode) {
+                    viewer.mouseDown(with:e);return true
+                }
+                if viewer.styleMode == "select", mods.contains(.option), viewer.beginBoxSelection(at:point) {return true}
+                if viewer.startTextDrag(point) || viewer.beginMarkedSelection(point,clicks:e.clickCount) {return true}
+            case .leftMouseDragged where viewer.erasing || viewer.selectingMark:viewer.mouseDragged(with:e);return true
+            case .leftMouseUp where viewer.erasing || viewer.selectingMark:viewer.mouseUp(with:e);return true
+            case .leftMouseDragged where viewer.draggingText:viewer.updateTextDrag(point);return true
+            case .leftMouseUp where viewer.draggingText:viewer.finishTextDrag(point);return true
+            case .leftMouseDragged where viewer.startBox != nil:viewer.mouseDragged(with:e);return true
+            case .leftMouseUp where viewer.startBox != nil:viewer.mouseUp(with:e);return true
+            case .leftMouseDragged where viewer.drawingInk:viewer.mouseDragged(with:e);return true
+            case .leftMouseUp where viewer.drawingInk:viewer.mouseUp(with:e);return true
+            default:break
+            }
+        }
+        if e.type == .magnify || (e.type == .scrollWheel && mods.contains(.command)){
+            let delta=e.type == .magnify ? e.magnification : e.scrollingDeltaY*(e.hasPreciseScrollingDeltas ? 0.006:0.085)
+            let factor=exp(max(-0.48,min(0.48,delta)))
+            if inside {
+                viewer.previewZoom(viewer.liveScale*factor,at:point)
+                viewer.handle("liveScale",["scale":viewer.liveScale]);return true
+            }
+            if viewer.isHidden {
+                let p=web.convert(e.locationInWindow,from:nil)
+                emit("gesture",["x":p.x,"y":web.isFlipped ? p.y:web.bounds.height-p.y,"factor":factor])
+                return true
+            }
+        }
+        return false
+    }
+    var closed=false
+    var quitting=false
+    var ready=false
+    var pendingOpen=[URL]()
+    func importBooks(_ urls:[URL], _ done:@escaping(Result<[Dict],Error>)->Void) {
+        var out:[Dict]=[]
+        func step(_ idx:Int) {
+            if idx >= urls.count { done(.success(out)); return }
+            let url = urls[idx]
+            let ext = url.pathExtension.lowercased()
+            if ext == "docx" {
+                storage.async {
+                    do {
+                        let raw = try Data(contentsOf: url, options: .mappedIfSafe)
+                        var key = Data("docx-pdf-v2:".utf8)
+                        key.append(raw)
+                        let id = digest(key)
+                        let dst = try source(id)
+                        let title = url.deletingPathExtension().lastPathComponent
+                        if fm.fileExists(atPath: dst.path),
+                           let cached = PDFDocument(url: dst),
+                           !cached.isLocked, cached.pageCount > 0 {
+                            out.append(["id": id, "title": title, "kind": "pdf", "course": "其他资料"])
+                            DispatchQueue.main.async { step(idx + 1) }
+                            return
+                        }
+                        let rendered = try renderDocxForPDF(url)
+                        DispatchQueue.main.async {
+                            let job = DocxPDFJob()
+                            job.run(rendered) { [job] res in
+                                _ = job
+                                switch res {
+                                case .failure(let err):
+                                    done(.failure(err))
+                                case .success(let pdfBytes):
+                                    self.storage.async {
+                                        do {
+                                            guard let check = PDFDocument(data: pdfBytes), !check.isLocked, check.pageCount > 0 else {
+                                                throw fail("生成的 PDF 内容无效，请检查原 Word 文档。")
+                                            }
+                                            try pdfBytes.write(to: dst, options: .atomic)
+                                            out.append(["id": id, "title": title, "kind": "pdf", "course": "其他资料"])
+                                            DispatchQueue.main.async { step(idx + 1) }
+                                        } catch {
+                                            DispatchQueue.main.async { done(.failure(error)) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch {
+                        DispatchQueue.main.async { done(.failure(error)) }
+                    }
+                }
+            } else {
+                storage.async {
+                    do {
+                        let item = try add(url)
+                        out.append(item)
+                        DispatchQueue.main.async { step(idx + 1) }
+                    } catch {
+                        DispatchQueue.main.async { done(.failure(error)) }
+                    }
+                }
+            }
+        }
+        step(0)
+    }
+    func importFiles(_ urls:[URL]) {
+        let accepted=urls.filter{["html","htm","pdf","docx"].contains($0.pathExtension.lowercased())}
+        guard !accepted.isEmpty else{return}
+        if accepted.contains(where: { $0.pathExtension.lowercased() == "docx" }) {
+            emit("message", ["text": "正在排版 Word 文档，请稍候…"])
+        }
+        importBooks(accepted) { result in
+            switch result {
+            case .success(let items):
+                self.web.callAsyncJavaScript("return await window.addImportedBooks(items, true)",arguments:["items":items],in:nil,in:.page,completionHandler:nil)
+            case .failure(let error):
+                self.emit("message",["text":error.localizedDescription])
+            }
+        }
+    }
+    func application(_ app:NSApplication,open urls:[URL]) {
+        if !ready { pendingOpen.append(contentsOf:urls) } else { importFiles(urls) }
+    }
+    func applicationDidFinishLaunching(_ n:Notification){
+        let menu=NSMenu()
+        func submenu(_ title:String,_ list:[(String,String,String)]) {
+            let m=NSMenu(title:title)
+            menu.addItem(withTitle:title,action:nil,keyEquivalent:"").submenu=m
+            for (name,action,key) in list {m.addItem(withTitle:name,action:NSSelectorFromString(action),keyEquivalent:key)}
+        }
+        submenu("Recall",[("隐藏Recall","hide:","h"),("退出Recall","terminate:","q")])
+        submenu("文件",[("导入资料","importBook","o"),("关闭窗口","performClose:","w")])
+        submenu("编辑",[("撤销","undo:","z"),("重做","redo:","Z"),("剪切","cut:","x"),("复制","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")])
+        submenu("窗口",[("最小化","performMiniaturize:","m"),("缩放","performZoom:","")])
+        submenu("帮助",[("使用指南","showManual",""),("快捷键","showBacklog","")])
+        NSApp.mainMenu=menu
+        if let icns = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let img = NSImage(contentsOf: icns) {
+            NSApp.applicationIconImage = img
+        }
+        let cfg=WKWebViewConfiguration()
+        cfg.userContentController.addScriptMessageHandler(self,contentWorld:.page,name:"shelf")
+        cfg.mediaTypesRequiringUserActionForPlayback=[]
+        web=WKWebView(frame:NSRect(x:0,y:0,width:1210,height:785),configuration:cfg)
+        web.navigationDelegate=self
+        win=StudyWindow(contentRect:web.frame,styleMask:[.titled,.closable,.resizable,.miniaturizable],backing:.buffered,defer:false)
+        win.title="Recall"
+        win.acceptsMouseMovedEvents=true
+        win.contentMinSize=NSSize(width:850,height:550)
+        let host=NSView(frame:web.frame)
+        win.contentView=host
+        web.autoresizingMask=[.width,.height]
+        host.addSubview(web)
+        viewer.isHidden=true
+        host.addSubview(viewer)
+        viewer.setup()
+        viewer.send={ [weak self] kind,data in self?.emit(kind,data) }
+        (win as? StudyWindow)?.route={ [weak self] e in self?.event(e) ?? false }
+        htmlCache.totalCostLimit=6*1024*1024
+        win.isReleasedWhenClosed=false
+        win.delegate=self
+        win.registerForDraggedTypes([.fileURL])
+        (win as? StudyWindow)?.dropHandler={ [weak self] urls in self?.importFiles(urls) }
+        #if VERIFY
+        showManual();showBacklog();precondition(helpWindows.count==2)
+        win.setFrameOrigin(NSPoint(x:-9000,y:-9000))
+        win.orderBack(nil)
+        #else
+        if let screen=NSScreen.main {
+            let frame=screen.visibleFrame
+            win.setContentSize(NSSize(width:min(1210,frame.width-48),height:min(785,frame.height-64)))
+        }
+        win.center()
+        win.setFrameAutosaveName("RecallReader")
+        win.makeKeyAndOrderFront(nil)
+        #endif
+        web.loadFileURL(res.appendingPathComponent("index.html"),allowingReadAccessTo:res)
+    }
+    private var helpWindows = [String:NSWindow]()
+    private func showDocument(_ name:String) {
+        if let panel=helpWindows[name] {panel.makeKeyAndOrderFront(nil);return}
+        let url=res.appendingPathComponent(name+".md")
+        // Show the bundled text read-only so the code signature stays intact.
+        guard let text=try? String(contentsOf:url,encoding:.utf8) else { NSSound.beep();return }
+        let panel=NSWindow(contentRect:NSRect(x:0,y:0,width:720,height:650),styleMask:[.titled,.closable,.resizable,.miniaturizable],backing:.buffered,defer:false)
+        panel.title=name
+        panel.isReleasedWhenClosed=false
+        helpWindows[name]=panel
+        let scroll=NSTextView.scrollableTextView()
+        guard let view=scroll.documentView as? NSTextView else{return}
+        view.isEditable=false;view.isSelectable=true
+        view.textContainerInset=NSSize(width:22,height:22)
+        view.font=NSFont.systemFont(ofSize:15)
+        let paragraph=NSMutableParagraphStyle();paragraph.lineSpacing=5;paragraph.paragraphSpacing=5
+        let output=NSMutableAttributedString()
+        var code=false
+        for line in text.components(separatedBy:"\n") {
+            if line.hasPrefix("```") {code.toggle();continue}
+            if line.hasPrefix("| ---") {continue}
+            var str=line
+            let title = !code && line.hasPrefix("#")
+            if title {str=String(str.drop(while:{$0=="#" || $0==" "}))}
+            if !code {str=str.replacingOccurrences(of:"`",with:"").replacingOccurrences(of:"**",with:"")}
+            if str.hasPrefix("| ") {str=String(str.dropFirst(2).dropLast(2)).replacingOccurrences(of:" | ",with:"　　")}
+            let font:NSFont = code ? .monospacedSystemFont(ofSize:13,weight:.regular) : title ? .boldSystemFont(ofSize:line.hasPrefix("# ") ? 23:18) : .systemFont(ofSize:15)
+            output.append(NSAttributedString(string:str+"\n",attributes:[.font:font,.foregroundColor:NSColor.textColor,.paragraphStyle:paragraph]))
+        }
+        view.textStorage?.setAttributedString(output)
+        panel.contentView=scroll
+        #if VERIFY
+        precondition(!view.isEditable && view.string.contains(name))
+        #else
+        panel.center();panel.makeKeyAndOrderFront(nil)
+        #endif
+    }
+    @objc func showManual(){showDocument("Guide")}
+    @objc func showBacklog(){showDocument("RecallShortcuts")}
+    @objc func importBook(){web.evaluateJavaScript("document.getElementById('add').click()")}
+    func webView(_ w:WKWebView,decidePolicyFor a:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void){
+        let u=a.request.url
+        let ok = (a.targetFrame?.isMainFrame == true && u?.path == res.appendingPathComponent("index.html").path) || u?.scheme=="about"
+        decisionHandler(ok ? .allow:.cancel)
+    }
+    func webView(_ w:WKWebView,didFinish navigation:WKNavigation!){
+        ready=true
+        if !pendingOpen.isEmpty {
+            let urls=pendingOpen
+            pendingOpen.removeAll()
+            importFiles(urls)
+        }
+        #if VERIFY
+        guard let script=try? String(contentsOfFile:courseFixture != nil ? "Tests/course-wk.js" : ProcessInfo.processInfo.environment["PUBLISH"] == "1" ? "Tests/publish.js" : ProcessInfo.processInfo.environment["REOPEN"] == "1" ? "Tests/reopen.js":"Tests/check.js",encoding:.utf8) else{exit(2)}
+        web.callAsyncJavaScript(script,arguments:[:],in:nil,in:.page){result in
+            print(result)
+            if case .failure = result {exit(1)}
+            exit(0)
+        }
+        #endif
+    }
+    func windowShouldClose(_ sender:NSWindow)->Bool { NSApp.terminate(nil); return false }
+    func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
+        if !ready || closed {return .terminateNow}
+        if quitting {return .terminateLater}
+        quitting=true
+        web.callAsyncJavaScript("return await window.finishSession?.()",arguments:[:],in:nil,in:.page){result in
+            var ok=false
+            if case .success(let flag)=result {ok=(flag as? Bool) ?? true}
+            if !ok {
+                let a=NSAlert();a.messageText="未能保存最新进度";a.informativeText="可以返回书架重试，或放弃未保存的改动并退出。"
+                a.addButton(withTitle:"返回");a.addButton(withTitle:"仍然退出")
+                ok=a.runModal() == .alertSecondButtonReturn
+            }
+            self.quitting=false;self.closed=ok;sender.reply(toApplicationShouldTerminate:ok)
+        }
+        return .terminateLater
+    }
+    func userContentController(_ controller:WKUserContentController,didReceive message:WKScriptMessage,replyHandler:@escaping(Any?,String?)->Void){
+        guard message.frameInfo.isMainFrame,let m=message.body as? Dict, let cmd=m["cmd"] as? String else {replyHandler(nil,"无效消息");return}
+        let id=m["id"] as? String ?? ""
+        do {
+            switch cmd {
+            case "pdf":
+                if m["op"] as? String == "cropBox" {
+                    let png=try viewer.cropPageBox(m)
+                    storage.async {
+                        do {
+                            let saved=try storeShotData(png)
+                            DispatchQueue.main.async { replyHandler(saved,nil) }
+                        } catch {
+                            DispatchQueue.main.async { replyHandler(nil,error.localizedDescription) }
+                        }
+                    }
+                } else {
+                    replyHandler(try viewer.command(m),nil)
+                }
+            case "saveShot":
+                guard var b64=m["data"] as? String,!b64.isEmpty else { throw fail("图片内容为空") }
+                if let comma=b64.firstIndex(of:",") { b64=String(b64[b64.index(after:comma)...]) }
+                guard let bytes=Data(base64Encoded:b64,options:.ignoreUnknownCharacters) else { throw fail("图片编码无效") }
+                storage.async {
+                    do {
+                        let saved=try storeShotData(bytes)
+                        DispatchQueue.main.async { replyHandler(saved,nil) }
+                    } catch {
+                        DispatchQueue.main.async { replyHandler(nil,error.localizedDescription) }
+                    }
+                }
+            case "loadShot":
+                let requested=(m["files"] as? [String]) ?? ((m["file"] as? String).map{[$0]} ?? [])
+                storage.async {
+                    var out:Dict=[:]
+                    for name in Set(requested) {
+                        if let url=try? shotURL(name), let bytes=try? Data(contentsOf:url,options:.mappedIfSafe) {
+                            out[name]="data:image/png;base64,"+bytes.base64EncodedString()
+                        }
+                    }
+                    DispatchQueue.main.async { replyHandler(out,nil) }
+                }
+            case "cropWebShot":
+                let numVal:(Any?)->CGFloat = { v in (v as? NSNumber).map{CGFloat($0.doubleValue)} ?? 0 }
+                let rx=max(0,numVal(m["x"])), ry=max(0,numVal(m["y"]))
+                let rw=max(4,min(max(4,web.bounds.width-rx),numVal(m["w"])))
+                let rh=max(4,min(max(4,web.bounds.height-ry),numVal(m["h"])))
+                let cfg=WKSnapshotConfiguration()
+                cfg.rect=CGRect(x:rx,y:ry,width:rw,height:rh)
+                cfg.snapshotWidth=NSNumber(value:Double(min(1400,max(rw*2,rw))))
+                web.takeSnapshot(with:cfg){image,err in
+                    guard let tiff=image?.tiffRepresentation else {
+                        replyHandler(nil,err?.localizedDescription ?? "页面截图失败");return
+                    }
+                    self.storage.async {
+                        do {
+                            let saved=try storeShotData(tiff)
+                            DispatchQueue.main.async { replyHandler(saved,nil) }
+                        } catch {
+                            DispatchQueue.main.async { replyHandler(nil,error.localizedDescription) }
+                        }
+                    }
+                }
+            case "keys":
+                boundKeys=Set((m["keys"] as? [String]) ?? [])
+                toolKeys=Set((m["toolKeys"] as? [String]) ?? [])
+                recordingKeys=(m["recording"] as? Bool) ?? false
+                replyHandler(true,nil)
+            case "load":
+                try fm.createDirectory(at:books,withIntermediateDirectories:true)
+                if fm.fileExists(atPath:store.path) {
+                    let bytes=try Data(contentsOf:store)
+                    guard var lib=try JSONSerialization.jsonObject(with:bytes) as? Dict else{throw fail("资料库格式错误")}
+                    if let key=lib["storageID"] as? String,let data=try? Data(contentsOf:progressFile),
+                       let state=try? JSONSerialization.jsonObject(with:data) as? Dict,state["storageID"] as? String==key,
+                       state["docs"] is [Dict] { for (k,v) in state where k != "notes" {lib[k]=v} }
+                    if var docs = lib["docs"] as? [Dict] {
+                        var upgraded = false
+                        for i in docs.indices {
+                            if (docs[i]["kind"] as? String) == "html",
+                               let docId = docs[i]["id"] as? String,
+                               let docURL = try? source(docId),
+                               let mapped = try? Data(contentsOf: docURL, options: .mappedIfSafe),
+                               ListeningPack.isListeningPack(mapped) {
+                                docs[i]["kind"] = "audio"
+                                upgraded = true
+                            }
+                        }
+                        if upgraded { lib["docs"] = docs }
+                    }
+                    let snap=root.appendingPathComponent("上次打开时的记录.json")
+                    let original=root.appendingPathComponent("升级前的记录.json")
+                    if !fm.fileExists(atPath:original.path){try bytes.write(to:original,options:.atomic)}
+                    try JSONSerialization.data(withJSONObject:lib).write(to:snap,options:.atomic)
+                    replyHandler(lib,nil)
+                } else {
+                    let docs: [Dict] = []
+                    replyHandler(["docs":docs,"notes":[]],nil)
+                }
+            case "save","progress":
+                guard let data=m["data"] as? Dict else {throw fail("保存内容无效")}
+                storage.async {
+                    do {
+                        try JSONSerialization.data(withJSONObject:data).write(to:cmd=="progress" ? progressFile:store,options:.atomic)
+                        DispatchQueue.main.async{replyHandler(true,nil)}
+                    }catch{DispatchQueue.main.async{replyHandler(nil,error.localizedDescription)}}
+                }
+            case "track":
+                guard id.range(of:"^[0-9]+-[0-9]+$",options:.regularExpression) != nil else{throw fail("录音编号无效")}
+                let docId = m["doc"] as? String ?? ""
+                let isCustom = !docId.isEmpty && docId != manifest[names[1]]
+                let customURL: URL? = isCustom ? try source(docId) : nil
+                storage.async { [weak self] in
+                    do {
+                        guard let self = self else { return }
+                        let trackURL: URL
+                        let range: [Int]
+                        if let u = customURL {
+                            if self.dynamicTracks[docId] == nil {
+                                let mapped = try Data(contentsOf: u, options: .mappedIfSafe)
+                                if let prepared = ListeningPack.prepare(mapped) {
+                                    self.dynamicTracks[docId] = prepared.tracks
+                                }
+                            }
+                            guard let r = self.dynamicTracks[docId]?[id], r.count == 2 else { throw fail("该录音没有索引") }
+                            trackURL = u; range = r
+                        } else {
+                            guard let r = self.offsets[id], r.count == 2 else { throw fail("该录音没有索引") }
+                            trackURL = res.appendingPathComponent("Books/"+names[1]); range = r
+                        }
+                        let file=try FileHandle(forReadingFrom:trackURL)
+                        defer {try? file.close()}
+                        try file.seek(toOffset:UInt64(range[0]))
+                        guard let bytes=try file.read(upToCount:range[1]),bytes.count==range[1],let base64=String(data:bytes,encoding:.ascii) else{throw fail("录音片段不完整")}
+                        let str="data:audio/mpeg;base64,"+base64
+                        DispatchQueue.main.async{replyHandler(str,nil)}
+                    }catch{DispatchQueue.main.async{replyHandler(nil,error.localizedDescription)}}
+                }
+            case "html":
+                if let cached=htmlCache.object(forKey:id as NSString){replyHandler(cached as String,nil);return}
+                let audio=id==manifest[names[1]]
+                let url=audio ? res.appendingPathComponent("listening.html") : try source(id)
+                storage.async { [weak self] in
+                    do {
+                        let bytes=try Data(contentsOf:url,options:.mappedIfSafe)
+                        guard audio || digest(bytes)==id else{throw fail("资料内容已变更或编码无效，请重新导入。")}
+                        let html: String
+                        if !audio, let prepared = ListeningPack.prepare(bytes) {
+                            self?.dynamicTracks[id] = prepared.tracks
+                            html = prepared.html
+                        } else {
+                            guard let raw = String(data:bytes,encoding:.utf8) else { throw fail("资料内容已变更或编码无效，请重新导入。") }
+                            html = raw
+                        }
+                        self?.htmlCache.setObject(html as NSString,forKey:id as NSString,cost:html.utf8.count)
+                        DispatchQueue.main.async{replyHandler(html,nil)}
+                    }catch{DispatchQueue.main.async{replyHandler(nil,error.localizedDescription)}}
+                }
+            case "import","old":
+                let panel=NSOpenPanel()
+                panel.allowedContentTypes=cmd=="old" ? [.json]:[.html,.pdf,docxContentType]
+                panel.allowsMultipleSelection=cmd=="import"
+                panel.beginSheetModal(for:win){ result in
+                    guard result == .OK else {replyHandler(false,nil);return}
+                    do {
+                        if cmd=="old"{replyHandler(try String(contentsOf:panel.urls[0],encoding:.utf8),nil)}
+                        else {
+                            let urls=panel.urls
+                            if urls.contains(where: { $0.pathExtension.lowercased() == "docx" }) {
+                                self.emit("message", ["text": "正在排版 Word 文档，请稍候…"])
+                            }
+                            self.importBooks(urls) { res in
+                                switch res {
+                                case .success(let items): replyHandler(items, nil)
+                                case .failure(let err): replyHandler(nil, err.localizedDescription)
+                                }
+                            }
+                        }
+                    }catch {replyHandler(nil,error.localizedDescription)}
+                }
+            case "publish":try publish(m,replyHandler)
+            case "export":
+                let panel=NSSavePanel();panel.nameFieldStringValue=(m["name"] as? String) ?? "复习笔记.md"
+                panel.beginSheetModal(for:win){result in
+                    guard result == .OK,let url=panel.url else {replyHandler(false,nil);return}
+                    do{try (m["text"] as? String ?? "").write(to:url,atomically:true,encoding:.utf8);replyHandler(true,nil)}
+                    catch{replyHandler(nil,error.localizedDescription)}
+                }
+            case "courseLink":
+                guard let raw=m["url"] as? String,let url=URL(string:raw),url.scheme=="https",
+                      let host=url.host,["whut.ai-augmented.com","www.maruwa-g.com"].contains(host),
+                      url.user==nil,url.password==nil,url.port==nil else{throw fail("无效的课程链接")}
+                #if !VERIFY
+                guard NSWorkspace.shared.open(url) else{throw fail("无法打开课程链接")}
+                #endif
+                replyHandler(true,nil)
+            case "folder":NSWorkspace.shared.open(root);replyHandler(true,nil)
+            #if VERIFY
+            case "gestureFixture":
+                let mid=CGPoint(x:viewer.bounds.midX,y:viewer.bounds.midY)
+                let vertical=m["vertical"] as? Bool == true
+                let offsets:[CGFloat]=vertical ? [-30,0,30]:[-80,0,80]
+                for (index,delta) in offsets.enumerated(){
+                    let local=CGPoint(x:mid.x+(vertical ? 0:delta),y:mid.y+(vertical ? delta:0))
+                    let loc=viewer.convert(local,to:nil)
+                    let e=NSEvent.mouseEvent(with:[.leftMouseDown,.leftMouseDragged,.leftMouseUp][index],location:loc,modifierFlags:[],timestamp:0,windowNumber:win.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:1)!
+                    guard event(e) else{throw fail("原生工具未收到输入")}
+                }
+                replyHandler(true,nil)
+            case "checkPreset":
+                let bar=viewer.bubble
+                bar.layoutSubtreeIfNeeded()
+                let buttons=bar.arrangedSubviews.compactMap{$0 as? NSButton}.filter{$0.imagePosition == .imageOnly && $0.image != nil}
+                guard !bar.isHidden,buttons.count==8,bar.frame.width<=viewer.bounds.width else{throw fail("原生选区菜单未能展开")}
+                if let rep=bar.bitmapImageRepForCachingDisplay(in:bar.bounds){
+                    bar.cacheDisplay(in:bar.bounds,to:rep)
+                    try rep.representation(using:.png,properties:[:])?.write(to:URL(fileURLWithPath:"build/presets41.png"))
+                }
+                buttons[2].performClick(nil);replyHandler(true,nil)
+            case "shot":
+                web.takeSnapshot(with:nil){image,error in
+                    if let t=image?.tiffRepresentation,let b=NSBitmapImageRep(data:t){try? b.representation(using:.png,properties:[:])?.write(to:URL(fileURLWithPath:"build/"+id+".png"))}
+                    replyHandler(true,nil)
+                }
+            case "courseFixture":
+                guard let path=courseFixture else{throw fail("未选择测试文件")}
+                replyHandler(try add(URL(fileURLWithPath:path)),nil)
+            case "fixture":replyHandler(try add(URL(fileURLWithPath:"Tests/import.html")),nil)
+            #endif
+            default:throw fail("不支持此操作")
+            }
+        } catch {replyHandler(nil,error.localizedDescription)}
+    }
+}
+let app=NSApplication.shared
+let shelf=Shelf()
+app.delegate=shelf
+#if VERIFY
+app.setActivationPolicy(.prohibited)
+#else
+app.setActivationPolicy(.regular)
+#endif
+app.run()

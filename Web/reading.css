@@ -1,0 +1,496 @@
+/* The native PDF viewport tracks #paper. No floating web controls over it. */
+#reader {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+}
+#reader header {
+  height: 52px;
+  flex: none;
+  padding: 0 14px;
+  gap: 5px;
+  background: var(--surface);
+}
+#reader header button {
+  padding: 7px 10px;
+  font-weight: 500;
+}
+#reader header .on,
+#reader header button.active {
+  background: var(--pale) !important;
+  color: var(--accent);
+}
+#reader header #docTitle {
+  font-size: 15px;
+  letter-spacing: -0.01em;
+}
+#reader header #status {
+  white-space: nowrap;
+  font-size: 12px;
+}
+#reader.pdf .onlyHTML,
+#reader:not(.pdf) .onlyPDF {
+  display: none !important;
+}
+#reader #desk {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+#reader #paper {
+  position: relative;
+  min-width: 0;
+  flex: 1;
+  background: var(--paper-bg);
+}
+#reader.pdf #paper {
+  background: #e6e8ec;
+}
+:root[data-theme='sepia'] #reader.pdf #paper {
+  background: #e5ddc9;
+}
+:root[data-theme='dark'] #reader.pdf #paper {
+  background: #141416;
+}
+#reader #notes {
+  border-left: 1px solid var(--line);
+  background: var(--panel-bg);
+  padding: 18px;
+}
+#reader #notes h2,
+#toc h2 {
+  font-size: 17px;
+  letter-spacing: -0.02em;
+}
+#tools,
+#bottom,
+#tabsBar,
+.fontControls,
+#colors,
+#lookup,
+#bottom .onlyPDF,
+.tab {
+  display: flex;
+  align-items: center;
+}
+#tools,
+#bottom,
+#tabsBar {
+  flex: none;
+  white-space: nowrap;
+}
+#tools {
+  height: 46px;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  padding: 0 14px;
+  gap: 3px;
+  font-size: 13.5px;
+}
+#tools em {
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+  margin: 0 5px;
+}
+#tools button,
+#bottom button,
+#lookup button {
+  height: 31px;
+  padding: 0 9px;
+  gap: 5px;
+  flex-shrink: 0;
+  border-radius: 16px;
+}
+#tools button.on,
+#bottom .on {
+  background: var(--pale);
+  color: var(--accent);
+}
+#tools button:active,
+#bottom button:active {
+  background: var(--hover);
+}
+#colors {
+  gap: 1px;
+  margin: 0 3px;
+  padding: 2px 5px;
+  border-radius: 16px;
+  background: var(--subtle);
+}
+#colors button {
+  padding: 0;
+  width: 22px;
+  height: 26px;
+  position: relative;
+}
+#colors button:before {
+  content: '';
+  display: block;
+  width: 14px;
+  height: 14px;
+  background: var(--c);
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px #0002;
+}
+#colors .chosen:before {
+  outline: 1.7px solid var(--accent);
+  outline-offset: 2px;
+}
+#colors button.cloze-ink:after {
+  content: '';
+  position: absolute;
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  border: 1.3px dashed color-mix(in srgb, var(--accent) 82%, transparent);
+  pointer-events: none;
+}
+#colors button.cloze-ink.chosen:after {
+  width: 22px;
+  height: 22px;
+}
+#tools #write {
+  color: var(--accent);
+  background: var(--pale);
+}
+#tip {
+  margin: 0 6px;
+  font-size: 12px;
+}
+#tools .fontControls {
+  border-radius: 16px;
+  background: var(--subtle);
+  padding: 0 2px;
+  font-variant-numeric: tabular-nums;
+}
+#tools #fontSize {
+  font-size: 12px;
+  padding: 0 4px;
+}
+#bottom {
+  height: 40px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-bg);
+  padding: 0 14px;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  gap: 3px;
+}
+#bottom .onlyPDF {
+  gap: 6px;
+}
+#bottom .htmlPos {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-left: 1px solid var(--line);
+  padding-left: 10px;
+  margin-left: 4px;
+}
+#bottom #htmlPage {
+  color: var(--ink);
+  font-size: 12.5px;
+  padding: 0 2px;
+}
+#bottom #htmlPct {
+  color: var(--muted);
+  font-size: 12px;
+  min-width: 34px;
+  text-align: right;
+}
+#bottom button {
+  height: 28px;
+}
+#bottom input:not([type='range']),
+#bottom select {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  padding: 4px 6px;
+  text-align: center;
+  height: 27px;
+}
+#bottom #percent {
+  width: 62px;
+}
+#bottom #number {
+  width: 52px;
+}
+#bottom #number::-webkit-inner-spin-button {
+  appearance: none;
+}
+#bottom #zoom {
+  accent-color: var(--accent);
+  width: clamp(105px, 13vw, 205px);
+  cursor: pointer;
+}
+#bottom svg {
+  width: 16px;
+  height: 16px;
+}
+#bottom small {
+  font-size: 12px;
+  padding-left: 8px;
+}
+#toc {
+  width: clamp(225px, 22vw, 330px);
+  padding: 15px 11px 8px;
+  background: var(--panel-bg);
+  border-right: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+#lookup {
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 1px 4px 1px 12px;
+}
+#lookup input {
+  border: none;
+  outline: none;
+  font-size: 13.5px;
+  background: transparent;
+  color: var(--ink);
+  flex: 1;
+  min-width: 0;
+}
+#lookup button {
+  padding: 0 5px;
+}
+#findCount,
+#htmlFindCount {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  padding: 0 3px;
+  flex-shrink: 0;
+}
+#findCount.miss,
+#htmlFindCount.miss {
+  color: #b42318;
+}
+#htmlFind {
+  position: absolute;
+  top: 10px;
+  right: 18px;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: min(304px, calc(100% - 28px));
+  padding: 3px 5px 3px 12px;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.1);
+}
+#desk:has(> #notes:not([hidden])) #htmlFind {
+  right: calc(clamp(260px, 25vw, 340px) + 18px);
+}
+#htmlFind input {
+  border: none;
+  outline: none;
+  font-size: 13.5px;
+  background: transparent;
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+}
+#htmlFind button {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+#htmlFind svg.lucide {
+  width: 15px;
+  height: 15px;
+}
+#toc h2 {
+  margin: 18px 8px 10px;
+}
+#chapters {
+  overflow: auto;
+  min-height: 0;
+}
+#chapters button {
+  width: 100%;
+  text-align: left;
+  line-height: 1.45;
+  justify-content: space-between;
+  font-size: 14px;
+  padding: 7px 9px;
+}
+#chapters button span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#chapters .here {
+  color: var(--accent);
+  background: var(--pale);
+  font-weight: 550;
+}
+.noOutline {
+  font-size: 14px;
+  line-height: 1.65;
+  padding: 8px;
+  color: var(--muted);
+}
+#tabsBar {
+  overflow: auto;
+  background: var(--subtle);
+  padding: 4px 12px;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  scrollbar-width: none;
+}
+.tab {
+  min-width: 138px;
+  max-width: 240px;
+  border-radius: 9px;
+  flex: 1;
+}
+.tab.current {
+  background: var(--surface);
+  box-shadow: 0 1px 3px #0001;
+  color: var(--accent);
+}
+.tab button {
+  padding: 5px 9px;
+  font-size: 13px;
+}
+.tab button:first-child {
+  flex: 1;
+  display: block;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.tab button:last-child {
+  padding: 5px;
+}
+.tab svg.lucide {
+  width: 14px;
+  height: 14px;
+}
+#message {
+  pointer-events: none;
+}
+body:has(#reader.pdf:not([hidden])) #message {
+  bottom: 4px;
+  padding: 8px 16px;
+  font-size: 13px;
+  max-width: 80%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 1050px) {
+  #tools {
+    gap: 1px;
+    padding-inline: 9px;
+  }
+  #tools em {
+    margin-inline: 3px;
+  }
+  #tools button,
+  #bottom button {
+    padding-inline: 7px;
+  }
+  #tip {
+    display: none;
+  }
+  #reader header button {
+    padding-inline: 7px;
+  }
+  #bottom {
+    padding-inline: 8px;
+  }
+  #reader.pdf #notes {
+    width: 245px;
+  }
+}
+
+@media (max-width: 940px) {
+  #tools .fontControls button {
+    padding-inline: 4px;
+  }
+  #tools #fontSize {
+    font-size: 11px;
+  }
+  #reader header #status {
+    display: none;
+  }
+  #reader #tools {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  #reader #bottom {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+}
+
+#tools [data-tool='erase'] img {
+  flex: none;
+  pointer-events: none;
+}
+#tools #mark svg {
+  border-bottom: 3px solid var(--mark-color, #ffe579);
+  height: 21px;
+}
+#tools #mark {
+  font-weight: 550;
+}
+#tools #tip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#bottom #collapse {
+  color: var(--ink);
+  margin-right: 5px;
+  gap: 4px;
+}
+#bottom #collapse[aria-expanded='false'] {
+  color: var(--accent);
+}
+#bottom #collapse svg {
+  width: 15px;
+}
+#reader:not(.pdf) #bottom small {
+  border-left: 1px solid var(--line);
+  padding-left: 14px;
+}
+@media (max-width: 940px) {
+  #bottom .onlyPDF,
+  #bottom .htmlPos {
+    gap: 2px;
+  }
+  #bottom .htmlPos {
+    padding-left: 6px;
+    margin-left: 2px;
+  }
+  #bottom #zoom {
+    width: 100px;
+  }
+  #tools button,
+  #bottom button {
+    padding-inline: 5px;
+  }
+  #tools .fontControls {
+    flex-shrink: 0;
+  }
+  #bottom #collapse {
+    margin-right: 0;
+  }
+}

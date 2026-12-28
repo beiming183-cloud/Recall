@@ -1,0 +1,8 @@
+{
+  "devDependencies": {
+    "dompurify": "^3.5.1",
+    "lucide-static": "^1.94.0",
+    "playwright": "^1.61.1",
+    "prettier": "^3.10.3"
+  }
+}
