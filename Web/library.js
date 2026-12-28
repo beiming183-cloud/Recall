@@ -40,8 +40,28 @@ function prepareLibrary() {
       changed = true
     }
   })
-  db.order = Object.hasOwn(orders, db.order) ? db.order : 'custom'
+  if (!db.shelfV2) {
+    db.shelfV2 = true
+    if (db.list === undefined || db.list === false) db.list = true
+    if (!db.order || db.order === 'custom') db.order = 'added'
+    changed = true
+  }
+  db.order = Object.hasOwn(orders, db.order) ? db.order : 'added'
   return changed
+}
+function formatFileTime(ts, fallback = '—') {
+  if (!Number.isFinite(ts) || ts < 1e11) return fallback
+  const d = new Date(ts),
+    now = new Date()
+  const pad = (n) => String(n).padStart(2, '0')
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const startOf = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
+  const diffDays = Math.round((startOf(now) - startOf(d)) / 86400000)
+  if (diffDays === 0) return `今天 ${hm}`
+  if (diffDays === 1) return `昨天 ${hm}`
+  if (d.getFullYear() === now.getFullYear())
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 function bookProgress(b) {
   if (b.kind === 'pdf' && b.pos?.num && b.pos?.count) {
@@ -121,7 +141,11 @@ function ordered(list, order) {
         custom: () => a.rank - b.rank,
         recent: () => (b.time || 0) - (a.time || 0),
         duration: () => (b.readMs || 0) - (a.readMs || 0),
-        added: () => b.added - a.added,
+        added: () => {
+          const ar = a.added >= 1e11 ? a.added : 0
+          const br = b.added >= 1e11 ? b.added : 0
+          return br - ar || a.rank - b.rank
+        },
         title: () => a.title.localeCompare(b.title, 'zh-CN', { numeric: true }),
       })[order]() || a.rank - b.rank,
   )
@@ -136,25 +160,56 @@ function orderUI() {
     )
     .join('')}</select></label>`
 }
-function renderBook(b) {
+function listHeaderUI() {
+  const col = (key, label, cls = '') =>
+    key
+      ? `<button type="button" class="colSort ${cls} ${db.order === key ? 'active' : ''}" data-sort="${key}">${label}${db.order === key ? ' ↓' : ''}</button>`
+      : `<span class="colLabel ${cls}">${label}</span>`
+  return `<div class="listHeader" role="row">${col('title', '名称', 'colName')}${col('', '进度', 'colProg')}${col('', '种类', 'colKind')}${col('added', '添加时间', 'colAdded')}${col('recent', '上次打开', 'colRecent')}<span class="colAct"></span></div>`
+}
+function finderIcon(kind) {
+  const accent = kind === 'pdf' ? '#d94848' : kind === 'audio' ? '#1f9d6c' : '#0071e3'
+  const tag = kind === 'pdf' ? 'PDF' : kind === 'audio' ? 'MP3' : 'HTML'
+  return `<span class="cover docIcon" aria-hidden="true"><svg viewBox="0 0 20 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M3 1.5h9.2L17 6.3V22a.5.5 0 0 1-.5.5h-13A.5.5 0 0 1 3 22V1.5Z" fill="#fff" stroke="#d0d4dc" stroke-width="1"/><path d="M12 1.5V6.5h5" fill="#f2f4f7" stroke="#d0d4dc" stroke-width="1" stroke-linejoin="round"/><rect x="4.5" y="13.5" width="11" height="5.5" rx="1.2" fill="${accent}" fill-opacity="0.14"/><text x="10" y="17.6" text-anchor="middle" font-size="4.4" font-weight="700" font-family="-apple-system,sans-serif" fill="${accent}">${tag}</text></svg></span>`
+}
+function renderBook(b, titleCounts = {}) {
   const custom = view === 'all' && db.order === 'custom',
     prog = bookProgress(b),
-    info = [
-      b.kind === 'pdf' ? 'PDF' : 'HTML',
-      prog?.label || (b.time ? stamp(b.time) : '未打开'),
-      duration(b),
-    ].join(' · ')
-  return `<div class="book" data-book="${b.id}" ${custom ? 'draggable="true"' : ''}><button title="${esc(b.title)} · ${esc(b.course)} · ${esc(b.pos?.label || '未打开')}" class="open" data-open="${b.id}">${cover(b)}<span class="description"><strong>${esc(b.title)}</strong><small>${info}</small>${b.tags?.length ? `<small class="tagline">${esc(tagsOf(b))}</small>` : ''}</span></button><button class="more" title="编辑、换封面或删除教材" data-edit="${b.id}">${icon('ellipsis')}</button></div>`
+    isDup = (titleCounts[b.title] || 0) > 1,
+    addedText = formatFileTime(b.added, '内置'),
+    openedText = b.time ? formatFileTime(b.time, '—') : '—',
+    kindShort = b.kind === 'pdf' ? 'PDF' : b.kind === 'audio' ? '听力' : 'HTML',
+    kindFull = b.kind === 'pdf' ? 'PDF 文稿' : b.kind === 'audio' ? '听力练习' : 'HTML 网页'
+  if (db.list) {
+    const dupNote = isDup && addedText !== '内置' ? `<span class="dupNote">${esc(addedText)}</span>` : ''
+    const progText = prog ? prog.label : '未打开'
+    return `<div class="book" data-book="${b.id}" ${custom ? 'draggable="true"' : ''}><button title="${esc(b.title)} · 添加：${esc(addedText)} · 上次打开：${esc(openedText)}" class="open listRow" data-open="${b.id}"><span class="colName">${finderIcon(b.kind)}<span class="nameLine"><strong>${esc(b.title)}</strong>${dupNote}</span></span><span class="colProg ${prog ? '' : 'muted'}">${esc(progText)}</span><span class="colKind">${kindFull}</span><span class="colAdded">${esc(addedText)}</span><span class="colRecent">${esc(openedText)}</span></button><button class="more" title="编辑、换封面或删除教材" data-edit="${b.id}">${icon('ellipsis')}</button></div>`
+  }
+  const badge = isDup && addedText !== '内置' ? `<span class="dupNote">${esc(addedText)}</span>` : ''
+  const info = [
+    kindShort,
+    prog?.label || (b.time ? openedText : '未打开'),
+    addedText !== '内置' ? addedText : duration(b),
+  ].join(' · ')
+  return `<div class="book" data-book="${b.id}" ${custom ? 'draggable="true"' : ''}><button title="${esc(b.title)} · 添加：${esc(addedText)}" class="open" data-open="${b.id}">${cover(b)}<span class="description"><strong>${esc(b.title)}${badge}</strong><small>${info}</small>${b.tags?.length ? `<small class="tagline">${esc(tagsOf(b))}</small>` : ''}</span></button><button class="more" title="编辑、换封面或删除教材" data-edit="${b.id}">${icon('ellipsis')}</button></div>`
 }
 function wireOrder() {
-  if (!$('ordering')) return
-  $('ordering').onchange = (e) => {
-    db.order = e.target.value
-    home()
-    save()
+  if ($('ordering')) {
+    $('ordering').onchange = (e) => {
+      db.order = e.target.value
+      home()
+      save()
+    }
   }
-  let moving = ''
   const grid = $('shelf')
+  grid.querySelectorAll('.listHeader [data-sort]').forEach((btn) => {
+    btn.onclick = () => {
+      db.order = btn.dataset.sort
+      home()
+      save()
+    }
+  })
+  let moving = ''
   grid.ondragstart = (e) => {
     const cell = e.target.closest('[draggable=true]')
     if (!cell) return

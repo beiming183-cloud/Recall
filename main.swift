@@ -61,6 +61,8 @@ func source(_ id:String) throws ->URL {
     return books.appendingPathComponent(id)
 }
 let docxContentType = UTType(filenameExtension: "docx") ?? UTType("org.openxmlformats.wordprocessingml.document") ?? .data
+let pptxContentType = UTType(filenameExtension: "pptx") ?? UTType("org.openxmlformats.presentationml.presentation") ?? .data
+let mdContentType = UTType(filenameExtension: "md") ?? UTType("net.daringfireball.markdown") ?? .plainText
 enum ListeningPack {
     private static let csp = Data("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; media-src data:; img-src data:\">".utf8)
     private static let bankTag = Data("<script id=\"bank\" type=\"application/json\">".utf8)
@@ -166,6 +168,10 @@ func add(_ url:URL) throws -> Dict {
     var kind = pdf ? "pdf" : "html"
     if ext == "docx" {
         bytes = try convertDocxToHTML(url)
+    } else if ext == "txt" {
+        bytes = try convertTxtToHTML(url)
+    } else if ext == "md" || ext == "markdown" {
+        bytes = try convertMarkdownToHTML(url)
     } else {
         bytes = try Data(contentsOf:url,options:.mappedIfSafe)
         if pdf {
@@ -332,15 +338,18 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
             }
         }
         if e.type == .magnify || (e.type == .scrollWheel && mods.contains(.command)){
+            let phase = e.type == .magnify ? e.phase : []
             let delta=e.type == .magnify ? e.magnification : e.scrollingDeltaY*(e.hasPreciseScrollingDeltas ? 0.006:0.085)
             let factor=exp(max(-0.48,min(0.48,delta)))
             if inside {
-                viewer.previewZoom(viewer.liveScale*factor,at:point)
-                viewer.handle("liveScale",["scale":viewer.liveScale]);return true
+                viewer.previewZoom(viewer.liveScale*factor,at:point,phase:phase)
+                viewer.emitLiveScaleIfNeeded(force: phase == .ended || phase == .cancelled)
+                return true
             }
             if viewer.isHidden {
                 let p=web.convert(e.locationInWindow,from:nil)
-                emit("gesture",["x":p.x,"y":web.isFlipped ? p.y:web.bounds.height-p.y,"factor":factor])
+                let ended = phase == .ended || phase == .cancelled
+                emit("gesture",["x":p.x,"y":web.isFlipped ? p.y:web.bounds.height-p.y,"factor":factor,"ended":ended])
                 return true
             }
         }
@@ -356,11 +365,16 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
             if idx >= urls.count { done(.success(out)); return }
             let url = urls[idx]
             let ext = url.pathExtension.lowercased()
-            if ext == "docx" {
+            if ext == "ppt" {
+                done(.failure(fail("暂不支持旧版二进制 .ppt 格式，请在 WPS 或 PowerPoint 中另存为 .pptx 或导出 PDF 后导入。")))
+                return
+            }
+            if ext == "docx" || ext == "pptx" {
+                let isPptx = ext == "pptx"
                 storage.async {
                     do {
                         let raw = try Data(contentsOf: url, options: .mappedIfSafe)
-                        var key = Data("docx-pdf-v2:".utf8)
+                        var key = Data((isPptx ? "pptx-pdf-v1:" : "docx-pdf-v2:").utf8)
                         key.append(raw)
                         let id = digest(key)
                         let dst = try source(id)
@@ -372,7 +386,7 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                             DispatchQueue.main.async { step(idx + 1) }
                             return
                         }
-                        let rendered = try renderDocxForPDF(url)
+                        let rendered = isPptx ? try renderPptxForPDF(url) : try renderDocxForPDF(url)
                         DispatchQueue.main.async {
                             let job = DocxPDFJob()
                             job.run(rendered) { [job] res in
@@ -384,7 +398,7 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                                     self.storage.async {
                                         do {
                                             guard let check = PDFDocument(data: pdfBytes), !check.isLocked, check.pageCount > 0 else {
-                                                throw fail("生成的 PDF 内容无效，请检查原 Word 文档。")
+                                                throw fail("生成的 PDF 内容无效，请检查原文档。")
                                             }
                                             try pdfBytes.write(to: dst, options: .atomic)
                                             out.append(["id": id, "title": title, "kind": "pdf", "course": "其他资料"])
@@ -415,10 +429,10 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         step(0)
     }
     func importFiles(_ urls:[URL]) {
-        let accepted=urls.filter{["html","htm","pdf","docx"].contains($0.pathExtension.lowercased())}
+        let accepted=urls.filter{["html","htm","pdf","docx","pptx","ppt","md","markdown","txt"].contains($0.pathExtension.lowercased())}
         guard !accepted.isEmpty else{return}
-        if accepted.contains(where: { $0.pathExtension.lowercased() == "docx" }) {
-            emit("message", ["text": "正在排版 Word 文档，请稍候…"])
+        if accepted.contains(where: { ["docx","pptx"].contains($0.pathExtension.lowercased()) }) {
+            emit("message", ["text": "正在排版文档，请稍候…"])
         }
         importBooks(accepted) { result in
             switch result {
@@ -725,7 +739,7 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                 }
             case "import","old":
                 let panel=NSOpenPanel()
-                panel.allowedContentTypes=cmd=="old" ? [.json]:[.html,.pdf,docxContentType]
+                panel.allowedContentTypes=cmd=="old" ? [.json]:[.html,.pdf,docxContentType,pptxContentType,mdContentType,.plainText]
                 panel.allowsMultipleSelection=cmd=="import"
                 panel.beginSheetModal(for:win){ result in
                     guard result == .OK else {replyHandler(false,nil);return}

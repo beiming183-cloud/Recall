@@ -979,88 +979,76 @@ final class StudyPDF: PDFView {
     }
     // One raster of the visible spread per gesture. Keep PDFKit at its original
     // scale during the burst, then perform one anchored vector layout.
-    private let preview=CALayer(),backdrop=CALayer()
-    private var settle:DispatchWorkItem?,fade:DispatchWorkItem?
-    private var targetScale:CGFloat?,pivot=CGPoint.zero,originalScale:CGFloat=1
+    // Pure GPU layer transform during pinch/wheel zoom: 0ms start, 0 CPU redraw,
+    // then one atomic vector commit when the gesture settles.
+    private var settle:DispatchWorkItem?
+    private var targetScale:CGFloat?,pivot=CGPoint.zero,pivotDoc=CGPoint.zero,originalScale:CGFloat=1
+    private var lastLiveScaleEmit:CFTimeInterval=0
     var liveScale:CGFloat {targetScale ?? scaleFactor}
-    func previewZoom(_ value:CGFloat, at point:CGPoint){
+    func emitLiveScaleIfNeeded(force:Bool=false){
+        let now=CACurrentMediaTime()
+        if !force && now - lastLiveScaleEmit < 0.05 { return }
+        lastLiveScaleEmit=now
+        handle("liveScale",["scale":liveScale])
+    }
+    func previewZoom(_ value:CGFloat, at point:CGPoint, phase:NSEvent.Phase=[]){
+        if (phase == .ended || phase == .cancelled), targetScale != nil {
+            endPreview()
+            return
+        }
         let next=max(0.2,min(32,value))
         guard abs(next-liveScale)>0.00001,document != nil else{return}
+        guard let sc=scroll, let dv=sc.documentView else{ zoom(next,at:point); return }
+        dv.wantsLayer=true
+        sc.contentView.wantsLayer=true
+        guard let dl=dv.layer else{ zoom(next,at:point); return }
         if targetScale==nil {
-            fade?.cancel();fade=nil;preview.removeAllAnimations();backdrop.removeAllAnimations()
-            preview.removeFromSuperlayer();backdrop.removeFromSuperlayer()
-            bubble.isHidden=true;originalScale=scaleFactor;pivot=point
-            let area=bounds.insetBy(dx:-bounds.width*0.2,dy:-bounds.height*0.2)
-            guard let c=CGContext(data:nil,width:Int(ceil(area.width)),height:Int(ceil(area.height)),bitsPerComponent:8,bytesPerRow:0,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else{zoom(next,at:point);return}
-            c.translateBy(x:-area.minX,y:-area.minY)
-            c.setFillColor(backgroundColor.cgColor);c.fill(area)
-            // PDFKit may report no visible pages while it is tiling. Resolve the
-            // clip directly against the layout, including neighboring pages.
-            let center=page(for:point,nearest:true) ?? currentPage
-            guard let ref=center,let doc=document else{return}
-            var indices=Set(visiblePages.map{doc.index(for:$0)})
-            indices.insert(doc.index(for:ref))
-            if displayMode != .singlePage {
-                for corner in [CGPoint(x:area.minX,y:area.maxY),CGPoint(x:area.maxX,y:area.minY)] {
-                    if let page=page(for:corner,nearest:true){indices.insert(doc.index(for:page))}
-                }
-            }
-            let lower=indices.min()!,upper=indices.max()!
-            var painted=false
-            for i in lower...min(upper,lower+32) {
-                guard let page=doc.page(at:i) else{continue}
-                let r=convert(page.bounds(for:displayBox),from:page)
-                if !area.intersects(r){continue};painted=true
-                c.saveGState();c.clip(to:r);c.setFillColor(NSColor.white.cgColor);c.fill(r)
-                c.translateBy(x:r.minX,y:r.minY);c.scaleBy(x:originalScale,y:originalScale)
-                page.draw(with:displayBox,to:c);c.restoreGState()
-            }
-            CATransaction.begin();CATransaction.setDisableActions(true)
-            guard painted,let image=c.makeImage() else{CATransaction.commit();zoom(next,at:point);return}
-            backdrop.frame=bounds;backdrop.backgroundColor=backgroundColor.cgColor;backdrop.opacity=1;backdrop.zPosition=899;layer?.addSublayer(backdrop)
-            preview.contents=image;preview.opacity=1;preview.bounds=CGRect(origin:.zero,size:area.size)
-            preview.anchorPoint=CGPoint(x:(point.x-area.minX)/area.width,y:(point.y-area.minY)/area.height)
-            preview.position=point;preview.zPosition=900;layer?.masksToBounds=true;layer?.addSublayer(preview)
-            CATransaction.commit()
+            bubble.isHidden=true
+            originalScale=scaleFactor
+            pivot=point
+            pivotDoc=dv.convert(point, from:self)
         }
-        targetScale=next;let ratio=next/originalScale
-        CATransaction.begin();CATransaction.setDisableActions(true)
-        preview.setAffineTransform(CGAffineTransform(scaleX:ratio,y:ratio));CATransaction.commit()
-        settle?.cancel();let work=DispatchWorkItem{[weak self] in self?.endPreview()};settle=work
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.095,execute:work)
+        targetScale=next
+        let ratio=next/max(originalScale, 0.01)
+        let lb=dl.bounds
+        let ap=dl.anchorPoint
+        let cx=lb.origin.x + ap.x * lb.size.width
+        let cy=lb.origin.y + ap.y * lb.size.height
+        let px=pivotDoc.x
+        let py=(dv.isFlipped != dl.isGeometryFlipped) ? (lb.origin.y + lb.size.height - (pivotDoc.y - lb.origin.y)) : pivotDoc.y
+        var t=CATransform3DIdentity
+        t=CATransform3DTranslate(t, (px-cx)*(1-ratio), (py-cy)*(1-ratio), 0)
+        t=CATransform3DScale(t, ratio, ratio, 1)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dl.transform=t
+        CATransaction.commit()
+        settle?.cancel()
+        let work=DispatchWorkItem{[weak self] in self?.endPreview()}
+        settle=work
+        let delay:TimeInterval = (phase == .began || phase == .changed) ? 0.35 : 0.16
+        DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:work)
     }
     func endPreview(commit:Bool=true, instant:Bool=false){
         settle?.cancel();settle=nil
-        guard let scale=targetScale,commit else{
-            if !commit || fade != nil {
-                targetScale=nil;fade?.cancel();fade=nil
-                preview.removeAllAnimations();backdrop.removeAllAnimations()
-                preview.removeFromSuperlayer();backdrop.removeFromSuperlayer();preview.contents=nil
+        let resetDocLayer = { [weak self] in
+            if let dl=self?.scroll?.documentView?.layer, !CATransform3DIsIdentity(dl.transform) {
+                dl.transform=CATransform3DIdentity
             }
+        }
+        guard let scale=targetScale else{
+            CATransaction.begin();CATransaction.setDisableActions(true)
+            resetDocLayer()
+            CATransaction.commit()
             return
         }
-        targetScale=nil;zoom(scale,at:pivot);displayIfNeeded();queue()
-        if instant {
-            fade?.cancel();fade=nil
-            preview.removeAllAnimations();backdrop.removeAllAnimations()
-            preview.removeFromSuperlayer();backdrop.removeFromSuperlayer();preview.contents=nil
-            return
-        }
-        let fadeAnim=CABasicAnimation(keyPath:"opacity")
-        fadeAnim.fromValue=1.0;fadeAnim.toValue=0.0;fadeAnim.duration=0.085
-        fadeAnim.timingFunction=CAMediaTimingFunction(name:.easeOut)
-        CATransaction.begin();CATransaction.setDisableActions(true)
-        preview.opacity=0;backdrop.opacity=0
+        targetScale=nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        resetDocLayer()
+        if commit { zoom(scale, at:pivot) }
         CATransaction.commit()
-        preview.add(fadeAnim,forKey:"zoomFade")
-        backdrop.add(fadeAnim,forKey:"zoomFade")
-        let work=DispatchWorkItem{[weak self] in
-            guard let self=self else{return}
-            self.fade=nil
-            self.preview.removeAllAnimations();self.backdrop.removeAllAnimations()
-            self.preview.removeFromSuperlayer();self.backdrop.removeFromSuperlayer();self.preview.contents=nil
-        }
-        fade=work;DispatchQueue.main.asyncAfter(deadline:.now()+0.09,execute:work)
+        if commit { queue() }
     }
     func scrollBy(dx:CGFloat=0, dy:CGFloat=0)->Bool {
         guard let content=scroll?.contentView else { return false }
@@ -1108,14 +1096,55 @@ final class StudyPDF: PDFView {
             if !scrollBy(dy: 58), single, canGoToNextPage { goToNextPage(nil) }
             return true
         case 123: // ArrowLeft
-            if !scrollBy(dx: -58), single, canGoToPreviousPage { goToPreviousPage(nil) }
+            if mods.contains(.shift) { _ = scrollBy(dx: -58) }
+            else { _ = stepPagePreservingViewport(delta: -1) }
             return true
         case 124: // ArrowRight
-            if !scrollBy(dx: 58), single, canGoToNextPage { goToNextPage(nil) }
+            if mods.contains(.shift) { _ = scrollBy(dx: 58) }
+            else { _ = stepPagePreservingViewport(delta: 1) }
             return true
         default:
             return false
         }
+    }
+    func stepPagePreservingViewport(delta:Int)->Bool {
+        guard let doc=document, doc.pageCount > 0 else { return false }
+        let viewCenter=CGPoint(x:bounds.midX, y:bounds.midY)
+        guard let cur=page(for:viewCenter, nearest:true) ?? currentPage else { return false }
+        let curIdx=doc.index(for:cur)
+        let curRect=convert(cur.bounds(for:displayBox), from:cur)
+        var step=delta
+        if (displayMode == .twoUp || displayMode == .twoUpContinuous), abs(delta) == 1 {
+            let probeIdx=curIdx + delta
+            if probeIdx >= 0 && probeIdx < doc.pageCount, let probe=doc.page(at:probeIdx) {
+                let probeRect=convert(probe.bounds(for:displayBox), from:probe)
+                if abs(probeRect.midY - curRect.midY) < max(curRect.height, probeRect.height) * 0.45 {
+                    step = delta * 2
+                }
+            }
+        }
+        let targetIdx=max(0, min(doc.pageCount - 1, curIdx + step))
+        guard targetIdx != curIdx, let target=doc.page(at:targetIdx) else { return false }
+        endPreview(instant:true)
+        let relX=min(1, max(0, (viewCenter.x - curRect.minX) / max(curRect.width, 1)))
+        let relY=min(1, max(0, (viewCenter.y - curRect.minY) / max(curRect.height, 1)))
+        if displayMode == .singlePage || displayMode == .twoUp {
+            go(to:target)
+            layoutDocumentView()
+        }
+        var targetRect=convert(target.bounds(for:displayBox), from:target)
+        if targetRect.width <= 0 || targetRect.height <= 0 {
+            go(to:target)
+            layoutDocumentView()
+            targetRect=convert(target.bounds(for:displayBox), from:target)
+        }
+        let anchor=CGPoint(
+            x:targetRect.minX + relX * targetRect.width,
+            y:targetRect.minY + relY * targetRect.height
+        )
+        move(anchor, to:viewCenter)
+        queue()
+        return true
     }
     func move(_ p:CGPoint,to target:CGPoint){
         guard let content=scroll?.contentView else{return}

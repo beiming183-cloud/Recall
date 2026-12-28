@@ -293,22 +293,24 @@ function home() {
         nCount = notesFor(b).length
       html += `<button class="row resume" data-open="${b.id}"><span class="resumeCover">${cover(b)}</span><span><b>继续阅读</b>　${esc(b.title)}<small>${esc(b.pos?.label || '上次阅读位置')} · ${nCount} 条标注 · ${duration(b)}</small></span><span class="grow"></span><span class="resumeBadge">继续 →</span></button>`
     }
-    if (list.length)
+    if (list.length) {
+      const sorted = view === 'recent' ? recent : ordered(list, db.order)
+      const titleCounts = {}
+      for (const b of sorted) titleCounts[b.title] = (titleCounts[b.title] || 0) + 1
       html +=
         '<div class="grid ' +
         (db.list ? 'compact' : '') +
         '">' +
-        (view === 'recent' ? recent : ordered(list, db.order))
-          .map(renderBook)
-          .join('') +
+        (db.list ? listHeaderUI() : '') +
+        sorted.map((b) => renderBook(b, titleCounts)).join('') +
         '</div>'
-    else if (!(term && marks.length))
+    } else if (!(term && marks.length))
       html += empty(
         term
           ? '没有找到相关资料'
           : view === 'recent'
             ? '打开过的资料会出现在这里'
-            : '导入 HTML、PDF 或 DOCX，开始复习',
+            : '导入 HTML、PDF、DOCX、PPTX、MD 或 TXT，开始复习',
       )
   }
   if (view === 'notes' || (term && marks.length)) {
@@ -848,14 +850,22 @@ async function acceptImport(items, external) {
     if (book) return
   }
   const fresh = []
+  let minRank = db.docs.reduce(
+    (m, d) => (Number.isFinite(d.rank) ? Math.min(m, d.rank) : m),
+    0,
+  )
   for (const b of items) {
     const exists = docFor(b.id)
     if (exists?.removed) {
       delete exists.removed
+      exists.added = Date.now()
+      minRank -= 1
+      exists.rank = minRank
       fresh.push(exists)
     } else if (!exists) {
       b.added = Date.now()
-      b.rank = db.docs.length
+      minRank -= 1
+      b.rank = minRank
       b.jacket = randomJacket()
       db.docs.push(b)
       fresh.push(b)

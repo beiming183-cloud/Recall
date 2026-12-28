@@ -377,6 +377,111 @@ if case .success(let pdfBytes) = pdfResult, let pdf = PDFDocument(data: pdfBytes
     check(false, "DocxPDFJob failed: \(String(describing: pdfResult))")
 }
 
+// 4. Lightweight TXT, Markdown, and PPTX conversion tests
+do {
+    // 4a. TXT -> HTML
+    let txtURL = tmp.appendingPathComponent("复习提纲.txt")
+    let txtBody = "第一章 热力学定律\n\n能量守恒是核心规律。\n第二行同一段落。\n\n第二章 熵增原理\n孤立系统熵不减。\n"
+    try txtBody.write(to: txtURL, atomically: true, encoding: .utf8)
+    let txtHTML = String(data: try convertTxtToHTML(txtURL), encoding: .utf8) ?? ""
+    check(txtHTML.contains("<h2 id=\"txt-h-1\">第一章 热力学定律</h2>"), "TXT detects chapter heading")
+    check(txtHTML.contains("能量守恒是核心规律。<br>第二行同一段落。"), "TXT preserves paragraph breaks")
+
+    // 4b. Markdown -> HTML
+    let mdURL = tmp.appendingPathComponent("算法笔记.md")
+    let mdBody = """
+    # 动态规划复习
+
+    - **状态定义**：`dp[i]`
+    - *转移方程*：[参考资料](https://example.com)
+
+    | 算法 | 复杂度 |
+    | --- | --- |
+    | 二分 | `O(log n)` |
+
+    ```python
+    def f(x):
+        return x + 1
+    ```
+    """
+    try mdBody.write(to: mdURL, atomically: true, encoding: .utf8)
+    let mdHTML = String(data: try convertMarkdownToHTML(mdURL), encoding: .utf8) ?? ""
+    check(mdHTML.contains("<h1 id=\"md-h-1\">动态规划复习</h1>"), "MD renders heading with id")
+    check(mdHTML.contains("<strong>状态定义</strong>") && mdHTML.contains("<code>dp[i]</code>"), "MD renders bold & inline code")
+    check(mdHTML.contains("<table><thead><tr><th>算法</th><th>复杂度</th></tr></thead>"), "MD renders GFM table")
+    check(mdHTML.contains("<pre><code class=\"language-python\">"), "MD renders fenced code block")
+
+    // 4c. PPTX -> 2-page 16:9 vector PDF via renderPptxForPDF + DocxPDFJob
+    let pptPresXML = """
+    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                    xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <p:sldIdLst>
+        <p:sldId id="256" r:id="rId1"/>
+        <p:sldId id="257" r:id="rId2"/>
+      </p:sldIdLst>
+      <p:sldSz cx="12192000" cy="6858000"/>
+    </p:presentation>
+    """
+    let pptRelsXML = """
+    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+    </Relationships>
+    """
+    let slide1XML = """
+    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+           xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <p:cSld><p:spTree>
+        <p:sp><p:nvSpPr><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr>
+          <p:txBody><a:p><a:r><a:t>第一讲 拉曼光谱基础</a:t></a:r></a:p></p:txBody></p:sp>
+        <p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr>
+          <p:txBody><a:p><a:r><a:t>分子振动与非弹性散射</a:t></a:r></a:p></p:txBody></p:sp>
+      </p:spTree></p:cSld>
+    </p:sld>
+    """
+    let slide2XML = """
+    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+           xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+      <p:cSld><p:spTree>
+        <p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+          <p:txBody><a:p><a:r><a:t>第二页 特征峰归属</a:t></a:r></a:p></p:txBody></p:sp>
+        <p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr>
+          <p:txBody><a:p><a:pPr lvl="1"/><a:r><a:t>主峰位于 420 cm-1</a:t></a:r></a:p></p:txBody></p:sp>
+      </p:spTree></p:cSld>
+    </p:sld>
+    """
+    let pptxURL = tmp.appendingPathComponent("拉曼课件.pptx")
+    try makeZip([
+        "ppt/presentation.xml": Data(pptPresXML.utf8),
+        "ppt/_rels/presentation.xml.rels": Data(pptRelsXML.utf8),
+        "ppt/slides/slide1.xml": Data(slide1XML.utf8),
+        "ppt/slides/slide2.xml": Data(slide2XML.utf8),
+    ], to: pptxURL)
+    let pptRendered = try renderPptxForPDF(pptxURL)
+    check(abs(pptRendered.page.widthPt - 960.0) < 1.0 && abs(pptRendered.page.heightPt - 540.0) < 1.0, "PPTX parses 16:9 slide size 960x540pt")
+    check(pptRendered.headings.count == 2, "PPTX collects 2 slide headings")
+    var pptPdfRes: Result<Data, Error>?
+    let pptJob = DocxPDFJob()
+    pptJob.run(pptRendered) { pptPdfRes = $0 }
+    let pptDeadline = Date().addingTimeInterval(20)
+    while pptPdfRes == nil && Date() < pptDeadline {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+    if case .success(let pBytes) = pptPdfRes, let pDoc = PDFDocument(data: pBytes) {
+        check(pDoc.pageCount == 2, "PPTX renders 2 PDF pages (got \(pDoc.pageCount))")
+        let s1 = pDoc.page(at: 0)?.string ?? ""
+        let s2 = pDoc.page(at: 1)?.string ?? ""
+        check(s1.contains("拉曼光谱基础") && s2.contains("特征峰归属"), "PPTX slide text preserved across pages")
+        check((pDoc.outlineRoot?.numberOfChildren ?? 0) == 2, "PPTX generates 2-entry PDFOutline")
+    } else {
+        check(false, "PPTX DocxPDFJob failed: \(String(describing: pptPdfRes))")
+    }
+}
+
 if failed == 0 {
     print("DocxCheck PASS (all HTML + native multi-page PDF + PDFOutline assertions passed)")
 } else {

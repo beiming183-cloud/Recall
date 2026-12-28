@@ -518,15 +518,15 @@ h2 {
   display: grid;
   grid-template-columns: repeat(
     auto-fill,
-    minmax(clamp(202px, 19vw, 246px), 1fr)
+    minmax(clamp(148px, 14vw, 178px), 1fr)
   );
-  gap: 38px clamp(30px, 4.2vw, 64px);
+  gap: 24px 22px;
   margin: 0 0 35px;
 }
 .book {
   position: relative;
   min-width: 0;
-  max-width: 290px;
+  max-width: 210px;
 }
 .open {
   width: 100%;
@@ -594,39 +594,160 @@ h2 {
   min-width: 0;
 }
 .book strong {
-  font-size: 16px;
+  font-size: 14.5px;
   font-weight: 600;
   letter-spacing: -0.015em;
-  margin-top: 20px;
+  margin-top: 11px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .book small {
-  font-size: 14px;
+  font-size: 12.5px;
+}
+.dupNote {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+  flex: none;
+  margin-left: 6px;
 }
 .compact {
   display: block;
 }
+.listHeader,
+.compact .listRow {
+  display: grid;
+  grid-template-columns: minmax(240px, 2.8fr) minmax(100px, 1.1fr) 92px 112px 112px 32px;
+  align-items: center;
+  gap: 12px;
+  padding: 0 10px;
+}
+.listHeader {
+  height: 30px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.listHeader .colSort,
+.listHeader .colLabel {
+  justify-self: start;
+  padding: 2px 0;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.listHeader .colSort:hover,
+.listHeader .colSort.active {
+  color: var(--ink);
+  font-weight: 600;
+  background: none;
+}
 .compact .book {
   max-width: 100%;
-  padding: 14px 0;
-  border-bottom: 1px solid var(--line);
+  padding: 0;
+  border-radius: 6px;
 }
-.compact .open {
+.compact .book:nth-child(even) {
+  background: var(--surface);
+}
+.compact .book:nth-child(odd) {
+  background: color-mix(in srgb, var(--ink) 2.5%, transparent);
+}
+.compact .book:hover {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.compact .listRow {
+  height: 36px;
+  width: 100%;
+  border-radius: 6px;
+}
+.compact .colName {
   display: flex;
-  gap: 23px;
   align-items: center;
-  padding-right: 40px;
+  gap: 9px;
+  min-width: 0;
+}
+.compact .nameLine {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  overflow: hidden;
 }
 .compact .book strong {
   margin-top: 0;
-  font-size: 17px;
+  font-size: 13.5px;
+  font-weight: 500;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.compact .cover {
-  width: 63px;
+.compact .cover.docIcon {
+  width: 18px;
+  height: 22px;
+  aspect-ratio: auto;
   flex: none;
-  border-radius: 2px 4px 4px 2px;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  overflow: visible;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.compact .cover.docIcon:before {
+  display: none;
+}
+.compact .cover.docIcon svg {
+  width: 18px;
+  height: 22px;
+  display: block;
+}
+.compact .open:hover .cover {
+  transform: none;
+}
+.compact .colProg,
+.compact .colKind,
+.compact .colAdded,
+.compact .colRecent {
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.compact .colProg:not(.muted) {
+  color: var(--ink);
+  opacity: 0.78;
 }
 .compact .more {
-  bottom: calc(50% - 15px);
+  right: 6px;
+  bottom: calc(50% - 14px);
+  width: 28px;
+  height: 28px;
+  opacity: 0.38;
+}
+.compact .book:hover .more,
+.compact .more:focus-visible {
+  opacity: 1;
+}
+@media (max-width: 860px) {
+  .listHeader,
+  .compact .listRow {
+    grid-template-columns: minmax(180px, 2.2fr) 84px 104px 32px;
+  }
+  .listHeader .colProg,
+  .compact .colProg,
+  .listHeader .colRecent,
+  .compact .colRecent {
+    display: none;
+  }
 }
 .resume {
   background: var(--panel-bg);

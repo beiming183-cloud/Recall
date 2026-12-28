@@ -869,12 +869,12 @@ function showZoom(factor) {
   )
   $('zoom').setAttribute('aria-valuetext', Math.round(factor * 100) + '%')
 }
-function changeZoom(factor, x, y) {
+function changeZoom(factor, x, y, ended = false) {
   if (!ctx?.ready) return
   const pdf = book.kind === 'pdf'
   const next = Math.min(pdf ? 32 : 12, Math.max(pdf ? 0.2 : 0.25, factor))
   if (selected) cancelSelection(true)
-  ctx.zoom(next, x, y)
+  ctx.zoom(next, x, y, ended)
   showZoom(next)
 }
 function zoomKey(k) {
@@ -1230,7 +1230,7 @@ window.nativeAction = (kind, data) => {
       data.y >= r.top &&
       data.y <= r.bottom
     )
-      changeZoom(scaleNow * data.factor, data.x, data.y)
+      changeZoom(scaleNow * data.factor, data.x, data.y, data.ended)
   }
   if (kind === 'escape') {
     if (cleanPage) showCleanPage(false)

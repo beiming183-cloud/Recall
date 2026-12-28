@@ -1954,3 +1954,551 @@ final class DocxPDFJob: NSObject, WKNavigationDelegate {
         return pdf.dataRepresentation() ?? pdfData
     }
 }
+
+// MARK: - 轻量级 TXT / Markdown / PPTX 导入转换（零外部依赖）
+
+private func decodePlainText(_ data: Data) -> String? {
+    if let s = String(data: data, encoding: .utf8) { return s }
+    if let s = String(data: data, encoding: .utf16) { return s }
+    let gb18030 = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+    if let s = String(data: data, encoding: String.Encoding(rawValue: gb18030)) { return s }
+    return String(data: data, encoding: .isoLatin1)
+}
+
+private func simpleEscHTML(_ s: String) -> String {
+    var out = ""
+    out.reserveCapacity(s.count + 16)
+    for ch in s {
+        switch ch {
+        case "&": out.append("&amp;")
+        case "<": out.append("&lt;")
+        case ">": out.append("&gt;")
+        case "\"": out.append("&quot;")
+        default: out.append(ch)
+        }
+    }
+    return out
+}
+
+private func wrapLightHTML(title: String, body: String, extraCSS: String = "") -> Data {
+    let css = """
+    :root { color-scheme: light; }
+    body { margin: 0 auto; max-width: 820px; padding: 36px 28px 64px; font-family: -apple-system, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif; font-size: 16px; line-height: 1.78; color: #1d1d1f; background: #ffffff; word-wrap: break-word; }
+    h1, h2, h3, h4, h5, h6 { margin: 1.35em 0 0.55em; line-height: 1.35; font-weight: 600; color: #111111; }
+    h1 { font-size: 1.75em; padding-bottom: 0.25em; border-bottom: 1px solid #e5e7eb; }
+    h2 { font-size: 1.35em; }
+    h3 { font-size: 1.15em; }
+    p { margin: 0 0 0.9em; }
+    ul, ol { margin: 0.4em 0 0.95em; padding-left: 1.6em; }
+    li { margin: 0.25em 0; }
+    blockquote { margin: 0.8em 0; padding: 0.5em 1em; border-left: 3px solid #0071e3; background: #f8f9fb; color: #424245; border-radius: 0 6px 6px 0; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.9em; background: #f3f4f6; padding: 0.12em 0.36em; border-radius: 4px; }
+    pre { margin: 0.9em 0; padding: 14px 16px; background: #f6f8fa; border: 1px solid #e5e7eb; border-radius: 8px; overflow-x: auto; line-height: 1.55; }
+    pre code { background: none; padding: 0; font-size: 0.88em; }
+    hr { border: 0; border-top: 1px solid #e5e7eb; margin: 1.5em 0; }
+    table { width: 100%; border-collapse: collapse; margin: 1em 0; font-size: 0.94em; }
+    th, td { border: 1px solid #d1d5db; padding: 7px 10px; text-align: left; }
+    th { background: #f8f9fb; font-weight: 600; }
+    a { color: #0071e3; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    img { max-width: 100%; height: auto; border-radius: 6px; }
+    \(extraCSS)
+    """
+    let html = """
+    <!DOCTYPE html>
+    <html lang="zh-CN">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>\(simpleEscHTML(title))</title>
+    <style>\(css)</style>
+    </head>
+    <body>
+    \(body)
+    </body>
+    </html>
+    """
+    return Data(html.utf8)
+}
+
+func convertTxtToHTML(_ url: URL) throws -> Data {
+    let raw = try Data(contentsOf: url, options: .mappedIfSafe)
+    guard let text = decodePlainText(raw) else {
+        throw docxFail("无法识别该文本文件的编码，请转为 UTF-8 后重试。")
+    }
+    let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    let title = url.deletingPathExtension().lastPathComponent
+    let headingPattern = #"^(第[一二三四五六七八九十百千万0-9]+[章节篇部讲节]|[一二三四五六七八九十]+[、.．]|[0-9]+(\.[0-9]+)*[、.．]\s*\S|Chapter\s+\d+|Part\s+\d+)"#
+    let headingRegex = try? NSRegularExpression(pattern: headingPattern, options: [.caseInsensitive])
+
+    var body = "<h1>\(simpleEscHTML(title))</h1>\n"
+    var para: [String] = []
+    var hIdx = 0
+    func flushPara() {
+        guard !para.isEmpty else { return }
+        let joined = para.map { simpleEscHTML($0) }.joined(separator: "<br>")
+        body += "<p>\(joined)</p>\n"
+        para.removeAll()
+    }
+    for line in normalized.components(separatedBy: "\n") {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            flushPara()
+            continue
+        }
+        let ns = trimmed as NSString
+        let isHeading = trimmed.count <= 48 &&
+            headingRegex?.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) != nil &&
+            !trimmed.hasSuffix("。") && !trimmed.hasSuffix(".") && !trimmed.hasSuffix("，")
+        if isHeading {
+            flushPara()
+            hIdx += 1
+            body += "<h2 id=\"txt-h-\(hIdx)\">\(simpleEscHTML(trimmed))</h2>\n"
+        } else {
+            para.append(line)
+        }
+    }
+    flushPara()
+    return wrapLightHTML(title: title, body: body)
+}
+
+private func renderMarkdownInline(_ raw: String) -> String {
+    // 1. Protect inline code spans first
+    var codeSlots: [String] = []
+    var work = ""
+    var i = raw.startIndex
+    while i < raw.endIndex {
+        if raw[i] == "`" {
+            var j = raw.index(after: i)
+            while j < raw.endIndex && raw[j] != "`" { j = raw.index(after: j) }
+            if j < raw.endIndex {
+                let snippet = String(raw[raw.index(after: i)..<j])
+                let token = "\u{0007}CODE\(codeSlots.count)\u{0007}"
+                codeSlots.append("<code>\(simpleEscHTML(snippet))</code>")
+                work.append(token)
+                i = raw.index(after: j)
+                continue
+            }
+        }
+        work.append(raw[i])
+        i = raw.index(after: i)
+    }
+
+    var s = simpleEscHTML(work)
+    func replace(_ pattern: String, _ tmpl: String) {
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return }
+        s = re.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: tmpl)
+    }
+    // Links [label](https://... | http://... | #...)
+    replace(#"\[([^\]]+)\]\(((?:https?://|#)[^)\s]+)\)"#, "<a href=\"$2\" target=\"_blank\" rel=\"noopener\">$1</a>")
+    replace(#"\*\*(.+?)\*\*"#, "<strong>$1</strong>")
+    replace(#"__(.+?)__"#, "<strong>$1</strong>")
+    replace(#"~~(.+?)~~"#, "<del>$1</del>")
+    replace(#"(?<!\*)\*([^*]+?)\*(?!\*)"#, "<em>$1</em>")
+
+    for (idx, html) in codeSlots.enumerated() {
+        s = s.replacingOccurrences(of: "\u{0007}CODE\(idx)\u{0007}", with: html)
+    }
+    return s
+}
+
+func convertMarkdownToHTML(_ url: URL) throws -> Data {
+    let raw = try Data(contentsOf: url, options: .mappedIfSafe)
+    guard let text = decodePlainText(raw) else {
+        throw docxFail("无法识别该 Markdown 文件的编码，请转为 UTF-8 后重试。")
+    }
+    let lines = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")
+    let title = url.deletingPathExtension().lastPathComponent
+    var body = ""
+    var i = 0
+    var hIdx = 0
+
+    func isTableSep(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard t.contains("|") && t.contains("-") else { return false }
+        let stripped = t.replacingOccurrences(of: "|", with: "").replacingOccurrences(of: "-", with: "").replacingOccurrences(of: ":", with: "").replacingOccurrences(of: " ", with: "")
+        return stripped.isEmpty
+    }
+    func splitCells(_ line: String) -> [String] {
+        var t = line.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("|") { t.removeFirst() }
+        if t.hasSuffix("|") { t.removeLast() }
+        return t.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    while i < lines.count {
+        let line = lines[i]
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { i += 1; continue }
+
+        // Fenced code block
+        if trimmed.hasPrefix("```") {
+            let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            var codeLines: [String] = []
+            i += 1
+            while i < lines.count && !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                codeLines.append(lines[i])
+                i += 1
+            }
+            if i < lines.count { i += 1 }
+            let cls = lang.isEmpty ? "" : " class=\"language-\(simpleEscHTML(lang))\""
+            body += "<pre><code\(cls)>\(simpleEscHTML(codeLines.joined(separator: "\n")))</code></pre>\n"
+            continue
+        }
+
+        // Heading #..######
+        if trimmed.hasPrefix("#") {
+            let hashes = trimmed.prefix { $0 == "#" }
+            if hashes.count >= 1 && hashes.count <= 6 {
+                let rest = trimmed.dropFirst(hashes.count)
+                if rest.isEmpty || rest.first == " " || rest.first == "\t" {
+                    hIdx += 1
+                    let textPart = rest.trimmingCharacters(in: .whitespaces)
+                    body += "<h\(hashes.count) id=\"md-h-\(hIdx)\">\(renderMarkdownInline(textPart))</h\(hashes.count)>\n"
+                    i += 1
+                    continue
+                }
+            }
+        }
+
+        // Horizontal rule
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            body += "<hr>\n"
+            i += 1
+            continue
+        }
+
+        // Blockquote
+        if trimmed.hasPrefix(">") {
+            var qlines: [String] = []
+            while i < lines.count {
+                let qt = lines[i].trimmingCharacters(in: .whitespaces)
+                guard qt.hasPrefix(">") else { break }
+                var content = String(qt.dropFirst())
+                if content.hasPrefix(" ") { content.removeFirst() }
+                qlines.append(renderMarkdownInline(content))
+                i += 1
+            }
+            body += "<blockquote><p>\(qlines.joined(separator: "<br>"))</p></blockquote>\n"
+            continue
+        }
+
+        // GFM table
+        if trimmed.contains("|"), i + 1 < lines.count, isTableSep(lines[i + 1]) {
+            let headers = splitCells(trimmed)
+            i += 2
+            var rows: [[String]] = []
+            while i < lines.count {
+                let rt = lines[i].trimmingCharacters(in: .whitespaces)
+                if rt.isEmpty || !rt.contains("|") { break }
+                rows.append(splitCells(rt))
+                i += 1
+            }
+            body += "<table><thead><tr>"
+            for h in headers { body += "<th>\(renderMarkdownInline(h))</th>" }
+            body += "</tr></thead><tbody>"
+            for r in rows {
+                body += "<tr>"
+                for idx in 0..<max(headers.count, r.count) {
+                    let cell = idx < r.count ? r[idx] : ""
+                    body += "<td>\(renderMarkdownInline(cell))</td>"
+                }
+                body += "</tr>"
+            }
+            body += "</tbody></table>\n"
+            continue
+        }
+
+        // Unordered list
+        if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
+            body += "<ul>\n"
+            while i < lines.count {
+                let lt = lines[i].trimmingCharacters(in: .whitespaces)
+                if lt.hasPrefix("- ") || lt.hasPrefix("* ") || lt.hasPrefix("+ ") {
+                    body += "<li>\(renderMarkdownInline(String(lt.dropFirst(2))))</li>\n"
+                    i += 1
+                } else { break }
+            }
+            body += "</ul>\n"
+            continue
+        }
+
+        // Ordered list
+        if let dot = trimmed.firstIndex(of: "."),
+           dot > trimmed.startIndex,
+           trimmed[..<dot].allSatisfy(\.isNumber),
+           trimmed.index(after: dot) < trimmed.endIndex,
+           trimmed[trimmed.index(after: dot)] == " " {
+            body += "<ol>\n"
+            while i < lines.count {
+                let lt = lines[i].trimmingCharacters(in: .whitespaces)
+                if let d = lt.firstIndex(of: "."),
+                   d > lt.startIndex,
+                   lt[..<d].allSatisfy(\.isNumber),
+                   lt.index(after: d) < lt.endIndex,
+                   lt[lt.index(after: d)] == " " {
+                    let content = String(lt[lt.index(d, offsetBy: 2)...])
+                    body += "<li>\(renderMarkdownInline(content))</li>\n"
+                    i += 1
+                } else { break }
+            }
+            body += "</ol>\n"
+            continue
+        }
+
+        // Paragraph
+        var plines: [String] = []
+        while i < lines.count {
+            let pt = lines[i].trimmingCharacters(in: .whitespaces)
+            if pt.isEmpty || pt.hasPrefix("#") || pt.hasPrefix("```") || pt.hasPrefix(">") ||
+                pt.hasPrefix("- ") || pt.hasPrefix("* ") || pt.hasPrefix("+ ") ||
+                pt == "---" || pt == "***" || pt == "___" { break }
+            if pt.contains("|"), i + 1 < lines.count, isTableSep(lines[i + 1]) { break }
+            plines.append(renderMarkdownInline(pt))
+            i += 1
+        }
+        if !plines.isEmpty {
+            body += "<p>\(plines.joined(separator: "<br>"))</p>\n"
+        }
+    }
+    return wrapLightHTML(title: title, body: body)
+}
+
+private func extractPptDirectory(_ url: URL, to dir: URL) throws {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+    proc.arguments = ["-qq", "-o", "--", url.path, "ppt/*", "-d", dir.path]
+    proc.standardOutput = Pipe()
+    proc.standardError = Pipe()
+    try proc.run()
+    proc.waitUntilExit()
+    let presPath = dir.appendingPathComponent("ppt/presentation.xml").path
+    guard FileManager.default.fileExists(atPath: presPath) else {
+        throw docxFail("无法读取 PPTX 演示文稿结构（ppt/presentation.xml）。")
+    }
+}
+
+private func pptxLoadRels(_ url: URL) -> [String: String] {
+    guard let data = try? Data(contentsOf: url),
+          let xml = try? XMLDocument(data: data),
+          let root = xml.rootElement() else { return [:] }
+    var map: [String: String] = [:]
+    for child in root.children ?? [] {
+        guard let el = child as? XMLElement, el.localName == "Relationship",
+              let id = el.attribute(forName: "Id")?.stringValue,
+              let target = el.attribute(forName: "Target")?.stringValue else { continue }
+        map[id] = target
+    }
+    return map
+}
+
+private func pptxImageDataURI(_ fileURL: URL) -> String? {
+    guard let data = try? Data(contentsOf: fileURL), data.count <= 8 * 1024 * 1024 else { return nil }
+    let ext = fileURL.pathExtension.lowercased()
+    let mime: String
+    switch ext {
+    case "png": mime = "image/png"
+    case "jpg", "jpeg": mime = "image/jpeg"
+    case "gif": mime = "image/gif"
+    case "webp": mime = "image/webp"
+    case "svg": mime = "image/svg+xml"
+    default: return nil
+    }
+    return "data:\(mime);base64,\(data.base64EncodedString())"
+}
+
+// 轻量级零依赖 PPTX 渲染：解析幻灯片标题、文本、列表、表格与内嵌图片，交给 DocxPDFJob 生成多页矢量 PDF
+func renderPptxForPDF(_ url: URL) throws -> DocxRendered {
+    let entries = try listZipEntries(url)
+    guard entries.contains("ppt/presentation.xml") else {
+        throw docxFail("无法解析该 PPTX 文件（可能已加密或文件损坏），请另存为未加密的 .pptx 或 PDF 后重试。")
+    }
+    for entry in entries {
+        if entry.hasPrefix("/") || entry.hasPrefix("\\") || entry.split(separator: "/").contains("..") {
+            throw docxFail("PPTX 文档包含异常路径，已拒绝导入。")
+        }
+    }
+
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("reviewshelf-pptx-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    try extractPptDirectory(url, to: tmpDir)
+
+    let presURL = tmpDir.appendingPathComponent("ppt/presentation.xml")
+    let presData = try Data(contentsOf: presURL)
+    let presXML = try XMLDocument(data: presData)
+    let presRels = pptxLoadRels(tmpDir.appendingPathComponent("ppt/_rels/presentation.xml.rels"))
+
+    // 幻灯片画布尺寸（默认 16:9 960x540 pt）
+    var spec = DocxPageSpec(
+        widthPt: 960,
+        heightPt: 540,
+        marginTopPt: 34,
+        marginBottomPt: 34,
+        marginLeftPt: 46,
+        marginRightPt: 46,
+        headerPt: 18,
+        footerPt: 22
+    )
+    if let sldSz = (try? presXML.nodes(forXPath: "//*[local-name()='sldSz']").first) as? XMLElement,
+       let cxStr = sldSz.attribute(forName: "cx")?.stringValue,
+       let cyStr = sldSz.attribute(forName: "cy")?.stringValue,
+       let cx = Double(cxStr), let cy = Double(cyStr), cx > 0, cy > 0 {
+        let wPt = CGFloat(cx / 12700.0)
+        let hPt = CGFloat(cy / 12700.0)
+        if wPt >= 300 && wPt <= 2000 && hPt >= 200 && hPt <= 1500 {
+            spec.widthPt = wPt
+            spec.heightPt = hPt
+        }
+    }
+
+    // 按 presentation.xml 顺序收集幻灯片路径
+    var slideFiles: [URL] = []
+    let pptDir = tmpDir.appendingPathComponent("ppt", isDirectory: true)
+    if let idNodes = try? presXML.nodes(forXPath: "//*[local-name()='sldId']") {
+        for node in idNodes {
+            guard let el = node as? XMLElement else { continue }
+            let rid = el.attribute(forName: "r:id")?.stringValue
+                ?? el.attributes?.first(where: { $0.name?.hasSuffix(":id") == true })?.stringValue
+            guard let id = rid, let target = presRels[id] else { continue }
+            let resolved = URL(fileURLWithPath: target, relativeTo: pptDir).standardizedFileURL
+            if FileManager.default.fileExists(atPath: resolved.path) {
+                slideFiles.append(resolved)
+            }
+        }
+    }
+    guard !slideFiles.isEmpty else {
+        throw docxFail("该 PPTX 中未找到可显示的幻灯片。")
+    }
+
+    let docTitle = url.deletingPathExtension().lastPathComponent
+    var headings: [DocxHeading] = []
+    var slidesHTML = ""
+    let contentPxH = Int(floor(spec.contentHeightPt * 4.0 / 3.0))
+
+    for (idx, slideURL) in slideFiles.enumerated() {
+        let num = idx + 1
+        let slideName = slideURL.lastPathComponent
+        let relsURL = slideURL.deletingLastPathComponent()
+            .appendingPathComponent("_rels/\(slideName).rels")
+        let rels = pptxLoadRels(relsURL)
+        guard let sData = try? Data(contentsOf: slideURL),
+              let sXML = try? XMLDocument(data: sData) else { continue }
+
+        var slideTitle = ""
+        var blocksHTML = ""
+
+        // 1. 提取文本框与标题
+        if let shapes = try? sXML.nodes(forXPath: "//*[local-name()='sp']") {
+            for node in shapes {
+                guard let sp = node as? XMLElement else { continue }
+                let phType = ((try? sp.nodes(forXPath: ".//*[local-name()='ph']").first) as? XMLElement)?
+                    .attribute(forName: "type")?.stringValue ?? ""
+                let isTitle = phType == "title" || phType == "ctrTitle"
+                guard let paras = try? sp.nodes(forXPath: ".//*[local-name()='txBody']/*[local-name()='p']") else { continue }
+                for pNode in paras {
+                    guard let pEl = pNode as? XMLElement else { continue }
+                    let pPr = (try? pEl.nodes(forXPath: "./*[local-name()='pPr']").first) as? XMLElement
+                    let lvl = Int(pPr?.attribute(forName: "lvl")?.stringValue ?? "0") ?? 0
+                    let texts = (try? pEl.nodes(forXPath: ".//*[local-name()='t']"))?.compactMap { $0.stringValue } ?? []
+                    let line = texts.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                    if line.isEmpty { continue }
+                    if isTitle && slideTitle.isEmpty {
+                        slideTitle = line
+                        blocksHTML += "<h2 class=\"ppt-title\" id=\"ppt-s-\(num)\">\(simpleEscHTML(line))</h2>\n"
+                    } else if isTitle {
+                        blocksHTML += "<p class=\"ppt-sub\">\(simpleEscHTML(line))</p>\n"
+                    } else {
+                        let pad = min(lvl, 4) * 20
+                        let bullet = lvl > 0 ? "• " : ""
+                        blocksHTML += "<p class=\"ppt-p\" style=\"padding-left:\(pad)px\">\(bullet)\(simpleEscHTML(line))</p>\n"
+                    }
+                }
+            }
+        }
+
+        // 2. 提取表格
+        if let tables = try? sXML.nodes(forXPath: "//*[local-name()='tbl']") {
+            for tNode in tables {
+                guard let tbl = tNode as? XMLElement,
+                      let rows = try? tbl.nodes(forXPath: "./*[local-name()='tr']") else { continue }
+                blocksHTML += "<table class=\"ppt-tbl\">"
+                for (rIdx, rNode) in rows.enumerated() {
+                    guard let tr = rNode as? XMLElement,
+                          let cells = try? tr.nodes(forXPath: "./*[local-name()='tc']") else { continue }
+                    blocksHTML += "<tr>"
+                    let tag = rIdx == 0 ? "th" : "td"
+                    for cNode in cells {
+                        let texts = (try? cNode.nodes(forXPath: ".//*[local-name()='t']"))?.compactMap { $0.stringValue } ?? []
+                        let val = texts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                        blocksHTML += "<\(tag)>\(simpleEscHTML(val))</\(tag)>"
+                    }
+                    blocksHTML += "</tr>"
+                }
+                blocksHTML += "</table>\n"
+            }
+        }
+
+        // 3. 提取内嵌图片
+        if let pics = try? sXML.nodes(forXPath: "//*[local-name()='pic']") {
+            var imgs: [String] = []
+            for pNode in pics {
+                guard let pic = pNode as? XMLElement,
+                      let blip = (try? pic.nodes(forXPath: ".//*[local-name()='blip']").first) as? XMLElement,
+                      let embed = blip.attribute(forName: "r:embed")?.stringValue
+                        ?? blip.attributes?.first(where: { $0.localName == "embed" })?.stringValue,
+                      let target = rels[embed] else { continue }
+                let imgURL = URL(fileURLWithPath: target, relativeTo: slideURL.deletingLastPathComponent()).standardizedFileURL
+                if let uri = pptxImageDataURI(imgURL) {
+                    imgs.append("<img class=\"ppt-img\" src=\"\(uri)\" alt=\"\">")
+                }
+            }
+            if !imgs.isEmpty {
+                blocksHTML += "<div class=\"ppt-media\">\(imgs.joined())</div>\n"
+            }
+        }
+
+        let headingLabel = slideTitle.isEmpty ? "第 \(num) 页" : "\(num). \(String(slideTitle.prefix(48)))"
+        headings.append(DocxHeading(id: "ppt-s-\(num)", level: 1, text: headingLabel))
+        if slideTitle.isEmpty {
+            blocksHTML = "<div id=\"ppt-s-\(num)\"></div>" + blocksHTML
+        }
+        if blocksHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            blocksHTML = "<div id=\"ppt-s-\(num)\" class=\"ppt-empty\">（第 \(num) 页空白幻灯片）</div>"
+        }
+        if idx > 0 {
+            slidesHTML += "<div data-break=\"hard\"></div>\n"
+        }
+        slidesHTML += "<section class=\"ppt-slide\"><div class=\"ppt-meta\">\(num) / \(slideFiles.count)</div>\(blocksHTML)</section>\n"
+    }
+
+    let html = """
+    <!DOCTYPE html>
+    <html lang="zh-CN">
+    <head>
+    <meta charset="utf-8">
+    <style>
+      * { box-sizing: border-box; }
+      html, body { margin: 0; padding: 0; background: #ffffff; color: #1d1d1f; font-family: -apple-system, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif; }
+      .docx-paper { width: 100%; }
+      .ppt-slide { min-height: \(max(200, contentPxH - 12))px; padding: 8px 4px 12px; position: relative; }
+      .ppt-meta { position: absolute; right: 4px; top: 0; font-size: 12px; color: #86868b; }
+      .ppt-title { margin: 0 0 18px; padding-right: 60px; font-size: 28px; line-height: 1.3; font-weight: 700; color: #111111; border-bottom: 2px solid #e5e7eb; padding-bottom: 10px; }
+      .ppt-sub { margin: 0 0 12px; font-size: 18px; line-height: 1.5; color: #424245; }
+      .ppt-p { margin: 0 0 10px; font-size: 17px; line-height: 1.62; color: #1d1d1f; }
+      .ppt-tbl { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 14px; }
+      .ppt-tbl th, .ppt-tbl td { border: 1px solid #d1d5db; padding: 6px 10px; text-align: left; }
+      .ppt-tbl th { background: #f5f5f7; font-weight: 600; }
+      .ppt-media { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 12px; align-items: flex-start; }
+      .ppt-img { max-width: 100%; max-height: \(max(160, contentPxH - 180))px; object-fit: contain; border-radius: 4px; }
+      .ppt-empty { color: #86868b; font-size: 15px; padding-top: 40px; }
+    </style>
+    </head>
+    <body>
+      <div class="docx-paper">\(slidesHTML)</div>
+    </body>
+    </html>
+    """
+    return DocxRendered(html: html, page: spec, headings: headings, headerText: nil, footerText: nil, title: docTitle)
+}

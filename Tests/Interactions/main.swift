@@ -361,5 +361,99 @@ do {
  _ = tracker.handle(type: .leftMouseUp, modifierFlags: [.option])
  check(tracker.handle(type: .flagsChanged, modifierFlags: []) == "Option", "early Option press before mouseUp still fires on release")
 }
+// ArrowLeft / ArrowRight page navigation preserves zoom scale and relative viewport anchor
+do {
+ func makeMultiPageSlides() -> PDFDocument {
+  let doc = PDFDocument()
+  let box = CGRect(x: 0, y: 0, width: 960, height: 540)
+  for i in 1...4 {
+   let d = NSMutableData()
+   guard let c = CGDataConsumer(data: d as CFMutableData) else { continue }
+   var r = box
+   guard let ctx = CGContext(consumer: c, mediaBox: &r, nil) else { continue }
+   ctx.beginPDFPage(nil)
+   ctx.setFillColor(NSColor.white.cgColor); ctx.fill(box)
+   ctx.setStrokeColor(NSColor.systemBlue.cgColor); ctx.setLineWidth(4)
+   ctx.stroke(box.insetBy(dx: 20, dy: 20))
+   ctx.endPDFPage(); ctx.closePDF()
+   if let page = PDFDocument(data: d as Data)?.page(at: 0) { doc.insert(page, at: i - 1) }
+  }
+  return doc
+ }
+ let slides = makeMultiPageSlides()
+ v.displayMode = .singlePageContinuous
+ v.document = slides
+ v.autoScales = false
+ v.scaleFactor = 1.6
+ v.layoutDocumentView()
+ // Center page 2 in viewport at 1.6x zoom (page is larger than viewport both horizontally & vertically)
+ if let p2 = slides.page(at: 1) {
+  let r2 = v.convert(p2.bounds(for: v.displayBox), from: p2)
+  v.move(CGPoint(x: r2.midX, y: r2.midY), to: CGPoint(x: v.bounds.midX, y: v.bounds.midY))
+  let scaleBefore = v.scaleFactor
+  let handledRight = v.handleNavigationKey(124, mods: [])
+  check(handledRight, "ArrowRight handled in continuous PDF view")
+  check(abs(v.scaleFactor - scaleBefore) < 0.001, "ArrowRight preserves zoom scale")
+  let center = CGPoint(x: v.bounds.midX, y: v.bounds.midY)
+  let afterRightPage = v.page(for: center, nearest: true)
+  let afterRightIdx = afterRightPage.map { slides.index(for: $0) } ?? -1
+  check(afterRightIdx == 2, "ArrowRight jumps from page 2 to page 3, got index \(afterRightIdx)")
+  if let p3 = slides.page(at: 2) {
+   let r3 = v.convert(p3.bounds(for: v.displayBox), from: p3)
+   let relX = (center.x - r3.minX) / max(r3.width, 1)
+   let relY = (center.y - r3.minY) / max(r3.height, 1)
+   check(abs(relX - 0.5) < 0.03 && abs(relY - 0.5) < 0.03, "ArrowRight keeps centered viewport on next page, got rel=(\(relX), \(relY))")
+  }
+  // Move off-center (relX ~ 0.28, relY ~ 0.70) on page 3, then press ArrowLeft back to page 2
+  if let p3 = slides.page(at: 2) {
+   let r3 = v.convert(p3.bounds(for: v.displayBox), from: p3)
+   v.move(CGPoint(x: r3.minX + 0.28 * r3.width, y: r3.minY + 0.70 * r3.height), to: center)
+   let handledLeft = v.handleNavigationKey(123, mods: [])
+   check(handledLeft, "ArrowLeft handled in continuous PDF view")
+   let afterLeftPage = v.page(for: center, nearest: true)
+   let afterLeftIdx = afterLeftPage.map { slides.index(for: $0) } ?? -1
+   check(afterLeftIdx == 1, "ArrowLeft jumps from page 3 back to page 2, got index \(afterLeftIdx)")
+   let r2After = v.convert(p2.bounds(for: v.displayBox), from: p2)
+   let relX = (center.x - r2After.minX) / max(r2After.width, 1)
+   let relY = (center.y - r2After.minY) / max(r2After.height, 1)
+   check(abs(relX - 0.28) < 0.03 && abs(relY - 0.70) < 0.03, "ArrowLeft keeps off-center viewport on previous page, got rel=(\(relX), \(relY))")
+  }
+ }
+}
+// Pure GPU previewZoom must transform documentView.layer, never clipView.layer
+do {
+ v.document = original
+ v.displayMode = .singlePageContinuous
+ v.scaleFactor = 1.0
+ v.layoutDocumentView()
+ let pivot = CGPoint(x: v.bounds.midX * 0.8, y: v.bounds.midY * 0.6)
+ let clipBefore = v.scroll?.contentView.layer?.transform ?? CATransform3DIdentity
+ v.previewZoom(1.5, at: pivot, phase: .began)
+ if let cl = v.scroll?.contentView.layer {
+  check(CATransform3DEqualToTransform(cl.transform, clipBefore), "previewZoom leaves clipView.layer.transform untouched")
+ }
+ if let dv = v.scroll?.documentView, let dl = dv.layer {
+  check(!CATransform3DIsIdentity(dl.transform), "previewZoom applies GPU transform on documentView.layer")
+  let pDoc = dv.convert(pivot, from: v)
+  let lb = dl.bounds, ap = dl.anchorPoint
+  let cx = lb.origin.x + ap.x * lb.size.width
+  let cy = lb.origin.y + ap.y * lb.size.height
+  let px = pDoc.x
+  let py = (dv.isFlipped != dl.isGeometryFlipped) ? (lb.origin.y + lb.size.height - (pDoc.y - lb.origin.y)) : pDoc.y
+  let t = dl.transform
+  let vx = px - cx, vy = py - cy
+  let nx = cx + t.m11 * vx + t.m21 * vy + t.m41
+  let ny = cy + t.m12 * vx + t.m22 * vy + t.m42
+  check(abs(nx - px) < 0.01 && abs(ny - py) < 0.01, "previewZoom keeps pivot stationary, got (\(nx),\(ny)) vs (\(px),\(py))")
+ }
+ v.endPreview(commit: true, instant: true)
+ if let cl = v.scroll?.contentView.layer {
+  check(abs(cl.transform.m11 - 1.5) < 0.01 && abs(cl.transform.m22 - 1.5) < 0.01, "PDFKit owns clipView.layer.transform scale 1.5, got (\(cl.transform.m11), \(cl.transform.m22))")
+ }
+ if let dl = v.scroll?.documentView?.layer {
+  check(CATransform3DIsIdentity(dl.transform), "endPreview resets documentView.layer.transform to identity")
+ }
+ check(abs(v.scaleFactor - 1.5) < 0.01, "endPreview commits scaleFactor 1.5, got \(v.scaleFactor)")
+}
 v.render([]);v.document=original;v.go(to:p);v.layoutDocumentView()
 print("failed checks",failures);exit(failures>0 ? 1:0)

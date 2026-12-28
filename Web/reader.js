@@ -243,15 +243,29 @@ function htmlReader(b) {
   // Scale via transform on a viewport-reflowed logical width (available / z),
   // matching browser pageZoom: components scale and wrap with zero horizontal
   // scrollbar while keeping WebKit pointer and annotation coordinates exact.
-  let zoomFrame, settleZoom, focus, zoomRequested, baseTransform
+  let zoomFrame, settleZoom, previewFrame, focus, zoomRequested, baseTransform, zoomPreview
   // WebKit rounds scroll offsets to pixels. Retain the exact focal point
   // until the reader scrolls, hits a boundary or moves the zoom gesture.
   let lastFocus
+  function paintZoomPreview() {
+    previewFrame = null
+    if (!zoomPreview || stopped) return
+    const ratio = zoomRequested / zoomPreview.z0
+    const dx = zoomPreview.px - zoomPreview.rectLeft
+    const dy = zoomPreview.py - zoomPreview.rectTop
+    const tx = zoomPreview.baseTx + dx * (1 - ratio)
+    const ty = dy * (1 - ratio)
+    surface.style.transformOrigin = '0 0'
+    surface.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${zoomRequested})`
+  }
   function commitZoom() {
     if (!focus || stopped) return
     clearTimeout(settleZoom)
     if (zoomFrame) cancelAnimationFrame(zoomFrame)
+    if (previewFrame) cancelAnimationFrame(previewFrame)
     zoomFrame = null
+    previewFrame = null
+    zoomPreview = null
     const { px, py, x, y, widthBefore, anchorEl, anchorRatio, atTop } = focus
     focus = null
     applyScale(zoomRequested)
@@ -284,14 +298,26 @@ function htmlReader(b) {
       : { px, py, x, y, scale: zoomRequested, time: performance.now() }
     schedule()
   }
-  function zoom(scale, x, y) {
+  function zoom(scale, x, y, ended = false) {
     if (!w || stopped) return
+    if (ended && zoomPreview) {
+      zoomRequested = scale
+      commitZoom()
+      return
+    }
+    const isGesture = x != null && y != null && !ended
     const r = f.getBoundingClientRect(),
       px = (x ?? r.left + r.width / 2) - r.left,
       py = (y ?? r.top + r.height / 2) - r.top
     if (px < 0 || px > r.width || py < 0 || py > r.height) return
     zoomRequested = scale
-    if (zoomFrame) return
+    if (isGesture && zoomPreview) {
+      if (!previewFrame) previewFrame = requestAnimationFrame(paintZoomPreview)
+      clearTimeout(settleZoom)
+      settleZoom = setTimeout(commitZoom, 140)
+      return
+    }
+    if (!isGesture && zoomFrame) return
     const body = surface.getBoundingClientRect(),
       z = b.zoom || 1
     let anchorEl = null,
@@ -324,6 +350,21 @@ function htmlReader(b) {
         focus.x = lastFocus.x
       if (lastFocus.py === py && Math.abs(lastFocus.y - focus.y) * z < 1.01)
         focus.y = lastFocus.y
+    }
+    if (isGesture) {
+      const m = surface.style.transform.match(/translateX\(([-\d.]+)px\)/)
+      zoomPreview = {
+        z0: z,
+        px,
+        py,
+        rectLeft: body.left,
+        rectTop: body.top,
+        baseTx: m ? parseFloat(m[1]) || 0 : 0,
+      }
+      if (!previewFrame) previewFrame = requestAnimationFrame(paintZoomPreview)
+      clearTimeout(settleZoom)
+      settleZoom = setTimeout(commitZoom, 140)
+      return
     }
     zoomFrame = requestAnimationFrame(commitZoom)
     settleZoom = setTimeout(commitZoom, 64)
