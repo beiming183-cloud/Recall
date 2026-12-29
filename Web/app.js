@@ -281,7 +281,7 @@ function home() {
         )
       : marks
   const filter = `<label class="filter"><span>${esc(course || '全部课程')}</span>${icon('chevron-down')}<select id="filter" aria-label="按课程筛选"><option value="">全部课程</option>${courses.map((c) => '<option ' + (course === c ? 'selected' : '') + '>' + esc(c) + '</option>').join('')}</select></label>`
-  const toggle = `<div class="layouts"><button id="grid" aria-label="书封视图" class="${db.list ? '' : 'chosen'}">${icon('layout-grid')}</button><button id="list" aria-label="列表视图" class="${db.list ? 'chosen' : ''}">${icon('list')}</button></div>`
+  const toggle = `<div class="layouts"><button id="grid" aria-label="书封视图" class="${db.list ? '' : 'chosen'}">${icon('layout-grid')}</button><button id="list" aria-label="列表视图" class="${db.list ? 'chosen' : ''}">${icon('list')}</button></div>${db.list ? '' : shelfColConfigUI()}`
   const subTitle =
     !term && view === 'all' && list.length
       ? `<small class="shelfSub">共 ${list.length} 本资料 · ${marks.length} 条重点与笔记</small>`
@@ -371,10 +371,209 @@ function home() {
 }
 const empty = (msg) =>
   '<div class="empty">' + icon('book-open') + msg + '</div>'
+function aiBadgeHTML(n) {
+  return n?.source === 'ai'
+    ? `<span class="aiTag" title="AI 自动导入的标注${n.aiBatch ? ' · 批次 ' + esc(n.aiBatch) : ''}">AI</span>`
+    : ''
+}
+function parseAiColor(v) {
+  if (Number.isInteger(v) && v >= 0 && v < palette.length) return v
+  const s = String(v ?? '').trim().toLowerCase()
+  const idx = inkNames.findIndex((name) => name === s || name.replace('色', '') === s)
+  if (idx >= 0) return idx
+  const en = ['yellow', 'green', 'blue', 'pink', 'red', 'orange', 'purple', 'cyan']
+  const eIdx = en.indexOf(s)
+  return eIdx >= 0 ? eIdx : 0
+}
+function aiItemSig(n) {
+  const b = n.box
+    ? `${n.box.x.toFixed(3)},${n.box.y.toFixed(3)},${n.box.w.toFixed(3)},${n.box.h.toFixed(3)}`
+    : ''
+  const ab = n.aiBox ? `${n.aiBox.selector || ''}|${n.aiBox.quote || ''}` : ''
+  return [n.doc, n.style || '', n.num || 0, (n.quote || '').slice(0, 120), b, ab].join('\u0001')
+}
+function applyAiAnnotationPacks(packs) {
+  if (!Array.isArray(packs) || !packs.length) return { added: 0, updated: 0, docs: [] }
+  const touchedDocs = new Set()
+  let added = 0,
+    updated = 0
+  const nowBase = Date.now()
+  let seq = 0
+  for (const pack of packs) {
+    const docId = String(pack?.docId || '')
+    const doc = db.docs.find((d) => d.id === docId && !d.removed)
+    if (!doc || !Array.isArray(pack.items) || !pack.items.length) continue
+    const batch = String(pack.batch || 'ai').slice(0, 80)
+    if (pack.replaceBatch) {
+      const before = db.notes.length
+      db.notes = db.notes.filter(
+        (n) => !(n.doc === docId && n.source === 'ai' && n.aiBatch === batch),
+      )
+      if (db.notes.length !== before) touchedDocs.add(docId)
+    }
+    const existingBySig = new Map()
+    for (const n of db.notes) {
+      if (n.doc === docId && n.source === 'ai') existingBySig.set(aiItemSig(n), n)
+    }
+    let docChanged = false
+    for (const raw of pack.items) {
+      if (!raw || typeof raw !== 'object') continue
+      const type = String(raw.type || raw.style || 'highlight').toLowerCase()
+      const quote = String(raw.quote || '').trim().slice(0, 2500)
+      const text = String(raw.text || '').trim().slice(0, 10000)
+      const colorIdx = parseAiColor(raw.color)
+      const mastery = ['hard', 'fuzzy', 'ok'].includes(raw.mastery) ? raw.mastery : ''
+      const tags = Array.isArray(raw.tags)
+        ? [...new Set(raw.tags.map((t) => String(t).trim()).filter(Boolean))].slice(0, 12)
+        : []
+      const base = {
+        id:
+          typeof crypto?.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : 'ai-' + nowBase + '-' + ++seq,
+        doc: docId,
+        time: nowBase + ++seq,
+        color: colorIdx,
+        text,
+        source: 'ai',
+        aiBatch: batch,
+        ...(mastery ? { mastery } : {}),
+        ...(tags.length ? { tags } : {}),
+      }
+      let note = null
+      if (doc.kind === 'pdf') {
+        const pno = Math.max(1, Number(raw.page) || 1)
+        if (type === 'box' && raw.box && typeof raw.box === 'object') {
+          note = {
+            ...base,
+            num: pno,
+            label: `第 ${pno} 页`,
+            quote: quote || 'AI 框选',
+            box: {
+              x: Number(raw.box.x) || 0,
+              y: Number(raw.box.y) || 0,
+              w: Number(raw.box.w) || 0,
+              h: Number(raw.box.h) || 0,
+            },
+            style: raw.tint === false ? 'none' : 'highlight',
+            ...(typeof raw.image === 'string' && raw.image ? { image: raw.image } : {}),
+          }
+        } else if (quote || text) {
+          const validStyle = ['highlight', 'underline', 'strike', 'none'].includes(type)
+            ? type
+            : type === 'note'
+              ? 'none'
+              : 'highlight'
+          const parts = Array.isArray(raw.parts) && raw.parts.length ? raw.parts : null
+          note = {
+            ...base,
+            num: pno,
+            label: `第 ${pno} 页`,
+            quote: quote || text.slice(0, 80) || 'AI 笔记',
+            style: parts ? validStyle : 'none',
+            ...(parts ? { parts, geom: Number(raw.geom) || 2 } : {}),
+          }
+        }
+      } else {
+        if (type === 'box' && (raw.selector || quote)) {
+          const sel = typeof raw.selector === 'string' ? raw.selector.trim().slice(0, 260) : ''
+          note = {
+            ...base,
+            label: String(raw.label || quote || 'AI 框选').slice(0, 44),
+            quote: quote || sel || 'AI 框选',
+            style: raw.tint === false ? 'box' : 'highlight',
+            aiBox: { ...(sel ? { selector: sel } : {}), ...(quote ? { quote } : {}) },
+          }
+        } else if (quote || text) {
+          const validStyle = ['highlight', 'underline', 'strike', 'bold', 'none'].includes(type)
+            ? type
+            : type === 'note'
+              ? 'none'
+              : 'highlight'
+          const prefix = typeof raw.prefix === 'string' ? raw.prefix.slice(-24) : ''
+          const suffix = typeof raw.suffix === 'string' ? raw.suffix.slice(0, 24) : ''
+          note = {
+            ...base,
+            label: String(raw.label || quote || 'AI 标注').slice(0, 44),
+            quote: quote || text.slice(0, 80) || 'AI 笔记',
+            style: quote ? validStyle : 'none',
+            ...(quote
+              ? {
+                  range: {
+                    root: { path: [] },
+                    start: 0,
+                    end: quote.length,
+                    raw: quote,
+                    ...(prefix ? { prefix } : {}),
+                    ...(suffix ? { suffix } : {}),
+                  },
+                }
+              : {}),
+          }
+        }
+      }
+      if (!note) continue
+      const sig = aiItemSig(note)
+      const prev = existingBySig.get(sig)
+      if (prev) {
+        if (note.text && prev.text !== note.text) {
+          prev.text = note.text
+          prev.time = note.time
+          updated++
+          docChanged = true
+        }
+        if (note.image && !prev.image) {
+          prev.image = note.image
+          docChanged = true
+        }
+        continue
+      }
+      if (!docChanged) {
+        checkpoint(docId)
+        docChanged = true
+      }
+      db.notes.unshift(note)
+      existingBySig.set(sig, note)
+      added++
+    }
+    if (docChanged) touchedDocs.add(docId)
+  }
+  const docs = [...touchedDocs]
+  if (docs.length) {
+    if (book && touchedDocs.has(book.id)) {
+      refresh()
+    } else if (!book) {
+      home()
+      schedule()
+    } else {
+      schedule()
+    }
+    const parts = []
+    if (added) parts.push(`新增 ${added} 条`)
+    if (updated) parts.push(`更新 ${updated} 条`)
+    if (parts.length) notify(`已导入 AI 标注（${parts.join('，')}）`)
+  }
+  return { added, updated, docs }
+}
+let pollingInbox = false
+async function pollAiInbox() {
+  if (pollingInbox || !db?.docs) return
+  pollingInbox = true
+  try {
+    const briefDocs = db.docs
+      .filter((d) => !d.removed)
+      .map((d) => ({ id: d.id, title: d.title, kind: d.kind }))
+    const packs = await api('pollInbox', { docs: briefDocs }).catch(() => [])
+    if (Array.isArray(packs) && packs.length) applyAiAnnotationPacks(packs)
+  } finally {
+    pollingInbox = false
+  }
+}
+if (typeof window !== 'undefined') window.pollAiInbox = pollAiInbox
 function item(n, global = false) {
   const hideQuote =
     !!n.image && (n.quote === '框选区域' || n.quote === '框选截图')
-  return `<div class="note"><div class="split"><span>${global ? esc(docFor(n.doc).title) + ' · ' : ''}${esc(n.label)} · ${stamp(n.time)}</span>${masteryBtnHTML(n)}<button title="编辑笔记" data-note="${n.id}">${icon('pencil')}</button></div><button class="jump" title="回到原文" data-jump="${n.id}">${hideQuote ? '' : `<q style="background:${n.style === 'none' ? 'transparent' : palette[n.color || 0]}">${esc(n.quote)}</q>`}${shotThumbHTML(n)}${n.text ? '<p class="noteBody">' + noteTextHTML(n.text) + '</p>' : ''}<small class="tagline">${esc(tagsOf(n))}</small></button></div>`
+  return `<div class="note"><div class="split"><span>${global ? esc(docFor(n.doc).title) + ' · ' : ''}${esc(n.label)} · ${stamp(n.time)}</span>${aiBadgeHTML(n)}${masteryBtnHTML(n)}<button title="编辑笔记" data-note="${n.id}">${icon('pencil')}</button></div><button class="jump" title="回到原文" data-jump="${n.id}">${hideQuote ? '' : `<q style="background:${n.style === 'none' ? 'transparent' : palette[n.color || 0]}">${esc(n.quote)}</q>`}${shotThumbHTML(n)}${n.text ? '<p class="noteBody">' + noteTextHTML(n.text) + '</p>' : ''}<small class="tagline">${esc(tagsOf(n))}</small></button></div>`
 }
 let notePanel = null
 function notePosition(n) {
@@ -488,7 +687,7 @@ function renderNotes(force = false) {
       const unanchoredBadge = ctx?.unanchored?.has(n.id)
         ? `<span class="unanchoredTag" title="原文已被修改或删除，笔记内容仍完整保留">原文已变更</span>${book?.kind !== 'pdf' && n.range ? `<button type="button" class="rebindBtn" data-rebind="${n.id}" title="在正文重新划选文字以恢复高亮定位">重绑</button>` : ''}`
         : ''
-      return `<div class="note ${tall ? 'tallNote ' : ''}${group.some((row) => row.n.id === state.active) ? 'currentNote' : ''}" style="top:${tops[k]}px;height:${h}px"><div class="split"><span>${esc(title)}${n.num && title !== '第 ' + n.num + ' 页' ? ' · 第 ' + Number(n.num) + ' 页' : ''}</span>${unanchoredBadge}${ink ? '' : masteryBtnHTML(n)}<button data-note="${n.id}" title="编辑笔记">${icon('pencil')}</button></div><button class="jump" data-jump="${n.id}" title="${esc(text || n.quote)}">${bodyHTML}${text ? `<p class="noteBody">${noteTextHTML(text)}</p>` : ''}</button></div>`
+      return `<div class="note ${tall ? 'tallNote ' : ''}${group.some((row) => row.n.id === state.active) ? 'currentNote' : ''}" style="top:${tops[k]}px;height:${h}px"><div class="split"><span>${esc(title)}${n.num && title !== '第 ' + n.num + ' 页' ? ' · 第 ' + Number(n.num) + ' 页' : ''}</span>${aiBadgeHTML(n)}${unanchoredBadge}${ink ? '' : masteryBtnHTML(n)}<button data-note="${n.id}" title="编辑笔记">${icon('pencil')}</button></div><button class="jump" data-jump="${n.id}" title="${esc(text || n.quote)}">${bodyHTML}${text ? `<p class="noteBody">${noteTextHTML(text)}</p>` : ''}</button></div>`
     })
     .join('')
 }
@@ -519,7 +718,7 @@ function panel(show = !$('notes').hidden) {
       heights: [],
       tops: [0],
     }
-    pane.innerHTML = `<div class="noteHead"><div class="noteHeadTop"><h2>笔记</h2><select aria-label="筛选笔记"><option value="all">全部</option><option value="hard">不会（待攻克）</option><option value="fuzzy">模糊</option><option value="ok">已掌握</option><option value="★">★ 重点</option><option value="？">？ 存疑</option><option value="ink">手写</option><option value="highlight">高亮</option><option value="text">有附注</option><option value="shot">有截图</option></select></div><div class="noteColorStrip"><button type="button" class="noteColorDot allDot chosen" data-note-color="-1">全部色</button>${palette.map((c, i) => `<button type="button" class="noteColorDot" data-note-color="${i}" title="只看${inkNames[i]}" aria-label="只看${inkNames[i]}" style="--c:${c}"></button>`).join('')}</div></div><div class="noteList"></div><p class="noteEmpty">暂无标注</p>`
+    pane.innerHTML = `<div class="noteHead"><div class="noteHeadTop"><h2>笔记</h2><button type="button" class="clearAiBtn" data-clear-ai="1" hidden title="清空当前文档全部 AI 标注">清空 AI</button><select aria-label="筛选笔记"><option value="all">全部</option><option value="ai">AI 标注</option><option value="hard">不会（待攻克）</option><option value="fuzzy">模糊</option><option value="ok">已掌握</option><option value="★">★ 重点</option><option value="？">？ 存疑</option><option value="ink">手写</option><option value="highlight">高亮</option><option value="text">有附注</option><option value="shot">有截图</option></select></div><div class="noteColorStrip"><button type="button" class="noteColorDot allDot chosen" data-note-color="-1">全部色</button>${palette.map((c, i) => `<button type="button" class="noteColorDot" data-note-color="${i}" title="只看${inkNames[i]}" aria-label="只看${inkNames[i]}" style="--c:${c}"></button>`).join('')}</div></div><div class="noteList"></div><p class="noteEmpty">暂无标注</p>`
     pane.querySelector('select').onchange = (e) => {
       notePanel.filter = e.target.value
       pane.scrollTop = 0
@@ -541,6 +740,8 @@ function panel(show = !$('notes').hidden) {
     pane.onscroll = () => renderNotes()
     pane.scrollTop = 0
   }
+  const clearAiBtn = pane.querySelector('.clearAiBtn')
+  if (clearAiBtn) clearAiBtn.hidden = !ns.some((n) => n.source === 'ai')
   const filter = notePanel.filter,
     colorFilter = notePanel.color,
     groups = []
@@ -549,6 +750,7 @@ function panel(show = !$('notes').hidden) {
       (n) =>
         (colorFilter < 0 || (n.color || 0) === colorFilter) &&
         (filter === 'all' ||
+          (filter === 'ai' && n.source === 'ai') ||
           n.style === filter ||
           n.symbol === filter ||
           (['hard', 'fuzzy', 'ok'].includes(filter) &&
@@ -603,6 +805,8 @@ function refresh(added, opts) {
 async function edit(n, isNew = false, focusTag = false) {
   editingID = n.id
   if (n.box && !n.image && isNew && book?.kind === 'pdf')
+    await captureSelectionShot(n)
+  else if (n.aiBox && !n.image && book?.kind !== 'pdf')
     await captureSelectionShot(n)
   if (n.image && !shotCache.has(n.image)) await ensureShots([n])
   const isTextbox = !!(n.frame && !n.symbol)
@@ -782,6 +986,25 @@ document.addEventListener('click', async (e) => {
     cancelSelection(true)
     setTool('select')
     notify('请在正文中划选新位置以重新绑定该笔记（按 Esc 取消）')
+    return
+  }
+  if (el.dataset.clearAi) {
+    if (!book) return
+    const aiNotes = db.notes.filter((x) => x.doc === book.id && x.source === 'ai')
+    if (!aiNotes.length) return
+    if (
+      await dialog(
+        '清空当前文档的 AI 标注？',
+        `将移除本资料中的 ${aiNotes.length} 条 AI 自动标注与框选（你的手标笔记完全保留，移除后也可按 ⌘Z 撤回）。`,
+        '清空 AI 标注',
+        true,
+      )
+    ) {
+      checkpoint(book.id)
+      db.notes = db.notes.filter((x) => !(x.doc === book.id && x.source === 'ai'))
+      refresh()
+      notify(`已清空 ${aiNotes.length} 条 AI 标注`)
+    }
     return
   }
   if (el.dataset.mastery) {
@@ -1286,6 +1509,7 @@ async function boot() {
       }
     }
     loaded = true
+    await pollAiInbox()
     if (pendingImports.length) await drainImports()
     if (migrated || !db.docs.some((d) => d.time)) await save()
   } catch (e) {

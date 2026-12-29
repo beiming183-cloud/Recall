@@ -46,6 +46,14 @@ function prepareLibrary() {
     if (!db.order || db.order === 'custom') db.order = 'added'
     changed = true
   }
+  if (!db.shelfColsV2) {
+    db.shelfColsV2 = true
+    if (Array.isArray(db.listCols)) {
+      if (!db.listCols.includes('progBar')) db.listCols.unshift('progBar')
+      if (!db.listCols.includes('duration')) db.listCols.push('duration')
+    }
+    changed = true
+  }
   db.order = Object.hasOwn(orders, db.order) ? db.order : 'added'
   return changed
 }
@@ -78,17 +86,19 @@ function bookProgress(b) {
   }
   return null
 }
-function cover(b) {
+function cover(b, preview = false) {
   const [sub, head] = kinds[b.kind] || [],
     orig = b.jacket === -1 && b.title === head + sub
   const bg = jackets[b.jacket] ? `jacket${b.jacket}.svg` : `${b.kind}.jpg`
   const prog = bookProgress(b)
+  const showCourse = preview || hasShelfCol('course')
+  const showBar = preview || hasShelfCol('progBar')
   const badge =
-    !orig && b.course
+    showCourse && !orig && b.course
       ? `<span class="coverCourse">${esc(b.course)}</span>`
       : ''
-  const bar = prog
-    ? `<span class="coverProg" aria-hidden="true"><i style="width:${prog.pct}%"></i></span>`
+  const bar = showBar
+    ? `<span class="coverProg" aria-hidden="true"><i style="width:${prog ? prog.pct : 0}%"></i></span>`
     : ''
   return `<div class="cover ${jackets[b.jacket] ? 'illustrated' : ''}" style="background-image:url('${bg}')">${badge}<b>${orig ? esc(head) + '<br>' + esc(sub) : esc(b.title)}</b>${bar}</div>`
 }
@@ -161,39 +171,50 @@ function orderUI() {
     .join('')}</select></label>`
 }
 const listColumnDefs = [
-  { key: 'prog', label: '进度', cls: 'colProg', width: 'minmax(96px, 1.1fr)' },
-  { key: 'course', label: '课程', cls: 'colCourse', width: 'minmax(84px, 0.95fr)' },
-  { key: 'notes', label: '笔记', cls: 'colNotes', width: '68px' },
-  { key: 'kind', label: '种类', cls: 'colKind', width: '92px' },
-  { key: 'added', label: '添加时间', cls: 'colAdded', width: '112px', sort: 'added' },
-  { key: 'recent', label: '上次打开', cls: 'colRecent', width: '112px', sort: 'recent' },
+  { key: 'progBar', label: '进度条', cls: 'colProgBar', width: '72px' },
+  { key: 'prog', label: '阅读进度', cls: 'colProg', width: 'minmax(78px, 0.9fr)' },
+  { key: 'duration', label: '复习时间', cls: 'colDuration', width: '84px', sort: 'duration' },
+  { key: 'course', label: '课程', cls: 'colCourse', width: 'minmax(78px, 0.9fr)' },
+  { key: 'notes', label: '笔记', cls: 'colNotes', width: '64px' },
+  { key: 'kind', label: '种类', cls: 'colKind', width: '74px' },
+  { key: 'added', label: '添加时间', cls: 'colAdded', width: '94px', sort: 'added' },
+  { key: 'recent', label: '上次打开', cls: 'colRecent', width: '94px', sort: 'recent' },
 ]
-const defaultListCols = ['prog', 'kind', 'added', 'recent']
+const defaultListCols = ['progBar', 'prog', 'duration', 'kind', 'added', 'recent']
 function activeListCols() {
   const saved = Array.isArray(db.listCols) ? db.listCols : defaultListCols
   const set = new Set(saved)
   return listColumnDefs.filter((c) => set.has(c.key))
 }
+function hasShelfCol(key) {
+  const saved = Array.isArray(db.listCols) ? db.listCols : defaultListCols
+  return saved.includes(key)
+}
 function listGridTemplate() {
   const cols = activeListCols()
-  return `minmax(220px, 2.8fr) ${cols.map((c) => c.width).join(' ')} 32px`.replace(/\s+/g, ' ')
+  return `minmax(160px, 2.4fr) ${cols.map((c) => c.width).join(' ')} 28px`.replace(/\s+/g, ' ')
 }
-function listHeaderUI() {
-  const cols = activeListCols()
-  const activeSet = new Set(cols.map((c) => c.key))
-  const col = (key, label, cls = '') =>
-    key
-      ? `<button type="button" class="colSort ${cls} ${db.order === key ? 'active' : ''}" data-sort="${key}">${label}${db.order === key ? ' ↓' : ''}</button>`
-      : `<span class="colLabel ${cls}">${label}</span>`
-  const menu = `<div class="colMenu" hidden role="menu" aria-label="自定义显示列"><div class="colMenuHead"><span>显示列</span><button type="button" class="colReset">恢复默认</button></div>${listColumnDefs
+function colMenuHTML() {
+  const activeSet = new Set(activeListCols().map((c) => c.key))
+  return `<div class="colMenu" hidden role="menu" aria-label="自定义显示内容"><div class="colMenuHead"><span>自定义显示</span><button type="button" class="colReset">恢复默认</button></div>${listColumnDefs
     .map(
       (c) =>
         `<label class="colOption"><input type="checkbox" data-col="${c.key}" ${activeSet.has(c.key) ? 'checked' : ''}><span>${c.label}</span></label>`,
     )
     .join('')}</div>`
+}
+function shelfColConfigUI() {
+  return `<span class="shelfColCfg"><button type="button" class="colConfigBtn" title="自定义显示内容" aria-label="自定义显示内容" aria-expanded="false">${icon('sliders-horizontal')}</button>${colMenuHTML()}</span>`
+}
+function listHeaderUI() {
+  const cols = activeListCols()
+  const col = (key, label, cls = '') =>
+    key
+      ? `<button type="button" class="colSort ${cls} ${db.order === key ? 'active' : ''}" data-sort="${key}">${label}${db.order === key ? ' ↓' : ''}</button>`
+      : `<span class="colLabel ${cls}">${label}</span>`
   return `<div class="listHeader" role="row">${col('title', '名称', 'colName')}${cols
     .map((c) => col(c.sort || '', c.label, c.cls))
-    .join('')}<span class="colAct"><button type="button" class="colConfigBtn" title="自定义显示列" aria-label="自定义显示列" aria-expanded="false">${icon('sliders-horizontal')}</button></span>${menu}</div>`
+    .join('')}<span class="colAct"><button type="button" class="colConfigBtn" title="自定义显示内容" aria-label="自定义显示内容" aria-expanded="false">${icon('sliders-horizontal')}</button></span>${colMenuHTML()}</div>`
 }
 function finderIcon(kind) {
   const accent = kind === 'pdf' ? '#d94848' : kind === 'audio' ? '#1f9d6c' : '#0071e3'
@@ -208,14 +229,22 @@ function renderBook(b, titleCounts = {}) {
     openedText = b.time ? formatFileTime(b.time, '—') : '—',
     kindShort = b.kind === 'pdf' ? 'PDF' : b.kind === 'audio' ? '听力' : 'HTML',
     kindFull = b.kind === 'pdf' ? 'PDF 文稿' : b.kind === 'audio' ? '听力练习' : 'HTML 网页'
+  const nCount = notesFor(b).length
+  const hasDur = (b.readMs || 0) >= 1000
+  const durText = hasDur ? duration(b) : '—'
   if (db.list) {
     const dupNote = isDup && addedText !== '内置' ? `<span class="dupNote">${esc(addedText)}</span>` : ''
     const progText = prog ? prog.label : '未打开'
-    const nCount = notesFor(b).length
     const cells = activeListCols()
       .map((c) => {
+        if (c.key === 'progBar') {
+          const pct = prog ? prog.pct : 0
+          return `<span class="colProgBar" title="${prog ? `阅读进度 ${pct}%` : '尚未开始阅读'}"><span class="listProgTrack" aria-hidden="true"><i style="width:${pct}%"></i></span></span>`
+        }
         if (c.key === 'prog')
           return `<span class="colProg ${prog ? '' : 'muted'}">${esc(progText)}</span>`
+        if (c.key === 'duration')
+          return `<span class="colDuration ${hasDur ? '' : 'muted'}">${esc(durText)}</span>`
         if (c.key === 'course')
           return `<span class="colCourse">${esc(b.course || '—')}</span>`
         if (c.key === 'notes')
@@ -228,15 +257,18 @@ function renderBook(b, titleCounts = {}) {
         return ''
       })
       .join('')
-    return `<div class="book" data-book="${b.id}" ${custom ? 'draggable="true"' : ''}><button title="${esc(b.title)} · 添加：${esc(addedText)} · 上次打开：${esc(openedText)}" class="open listRow" data-open="${b.id}"><span class="colName">${finderIcon(b.kind)}<span class="nameLine"><strong>${esc(b.title)}</strong>${dupNote}</span></span>${cells}</button><button class="more" title="编辑、换封面或删除教材" data-edit="${b.id}">${icon('ellipsis')}</button></div>`
+    return `<div class="book" data-book="${b.id}" ${custom ? 'draggable="true"' : ''}><button title="${esc(b.title)} · 复习时间：${esc(durText)} · 添加：${esc(addedText)} · 上次打开：${esc(openedText)}" class="open listRow" data-open="${b.id}"><span class="colName">${finderIcon(b.kind)}<span class="nameLine"><strong>${esc(b.title)}</strong>${dupNote}</span></span>${cells}</button><button class="more" title="编辑、换封面或删除教材" data-edit="${b.id}">${icon('ellipsis')}</button></div>`
   }
   const badge = isDup && addedText !== '内置' ? `<span class="dupNote">${esc(addedText)}</span>` : ''
-  const info = [
-    kindShort,
-    prog?.label || (b.time ? openedText : '未打开'),
-    addedText !== '内置' ? addedText : duration(b),
-  ].join(' · ')
-  return `<div class="book" data-book="${b.id}" ${custom ? 'draggable="true"' : ''}><button title="${esc(b.title)} · 添加：${esc(addedText)}" class="open" data-open="${b.id}">${cover(b)}<span class="description"><strong>${esc(b.title)}${badge}</strong><small>${info}</small>${b.tags?.length ? `<small class="tagline">${esc(tagsOf(b))}</small>` : ''}</span></button><button class="more" title="编辑、换封面或删除教材" data-edit="${b.id}">${icon('ellipsis')}</button></div>`
+  const parts = []
+  if (hasShelfCol('kind')) parts.push(kindShort)
+  if (hasShelfCol('prog')) parts.push(prog?.label || '未打开')
+  if (hasShelfCol('duration')) parts.push(hasDur ? durText : '0 秒')
+  if (hasShelfCol('notes') && nCount) parts.push(`${nCount} 条笔记`)
+  if (hasShelfCol('added') && addedText !== '内置') parts.push(addedText)
+  if (hasShelfCol('recent') && b.time && openedText !== addedText) parts.push(openedText)
+  const info = parts.join(' · ')
+  return `<div class="book" data-book="${b.id}" ${custom ? 'draggable="true"' : ''}><button title="${esc(b.title)} · 复习时间：${esc(durText)} · 添加：${esc(addedText)}" class="open" data-open="${b.id}">${cover(b)}<span class="description"><strong>${esc(b.title)}${badge}</strong>${info ? `<small>${esc(info)}</small>` : ''}${b.tags?.length ? `<small class="tagline">${esc(tagsOf(b))}</small>` : ''}</span></button><button class="more" title="编辑、换封面或删除教材" data-edit="${b.id}">${icon('ellipsis')}</button></div>`
 }
 function wireOrder() {
   if ($('ordering')) {
@@ -353,11 +385,14 @@ async function bookInfo(b) {
     'custom',
   )
   let preview = () => {
-    $('jacketPreview').innerHTML = cover({
-      ...b,
-      jacket,
-      title: $('title').value || b.title,
-    })
+    $('jacketPreview').innerHTML = cover(
+      {
+        ...b,
+        jacket,
+        title: $('title').value || b.title,
+      },
+      true,
+    )
     $('jacketName').textContent = jackets[jacket] || '原封面'
   }
   const canReplace = b.id !== db.builtins?.audio

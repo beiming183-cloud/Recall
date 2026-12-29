@@ -18,6 +18,7 @@ let progressFile=root.appendingPathComponent("progress.json")
 let books = root.appendingPathComponent("Books")
 let shots = root.appendingPathComponent("Shots")
 let notesDir = root.appendingPathComponent("Notes")
+let inboxDir = root.appendingPathComponent("Inbox")
 let names = ["材料工程基础例题复习册.html","高级英语听力练习.html","高级英语听力题册.pdf"]
 func fail(_ msg:String)->NSError { NSError(domain:"Shelf",code:1,userInfo:[NSLocalizedDescriptionKey:msg]) }
 func digest(_ bytes:Data)->String { SHA256.hash(data:bytes).map{String(format:"%02x",$0)}.joined() }
@@ -201,6 +202,9 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
     var watchedFD:Int32 = -1
     var watchedStamp=""
     var watchDebounce:DispatchWorkItem?
+    var inboxWatcher:DispatchSourceFileSystemObject?
+    var inboxFD:Int32 = -1
+    var inboxDebounce:DispatchWorkItem?
     private static let packInkNames=["黄色","绿色","蓝色","粉色","红色","橙色","紫色","青色"]
     private func fileStamp(_ url:URL)->String {
         guard let attrs=try? fm.attributesOfItem(atPath:url.path) else { return "" }
@@ -260,6 +264,285 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         htmlWatcher=src
         src.resume()
     }
+    func stopWatchingInbox(){
+        inboxDebounce?.cancel();inboxDebounce=nil
+        if let src=inboxWatcher { inboxWatcher=nil; src.cancel() }
+        else if inboxFD >= 0 { close(inboxFD); inboxFD = -1 }
+    }
+    func watchInbox(){
+        stopWatchingInbox()
+        try? fm.createDirectory(at:inboxDir, withIntermediateDirectories:true)
+        let fd=open(inboxDir.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        inboxFD=fd
+        let src=DispatchSource.makeFileSystemObjectSource(fileDescriptor:fd, eventMask:[.write,.rename,.extend,.attrib], queue:storage)
+        src.setEventHandler { [weak self] in
+            guard let self=self else { return }
+            self.inboxDebounce?.cancel()
+            let work=DispatchWorkItem { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self=self, self.ready else { return }
+                    self.emit("aiInbox", [:])
+                }
+            }
+            self.inboxDebounce=work
+            self.storage.asyncAfter(deadline:.now()+0.25, execute:work)
+        }
+        src.setCancelHandler { [weak self] in
+            close(fd)
+            if self?.inboxFD == fd { self?.inboxFD = -1 }
+        }
+        inboxWatcher=src
+        src.resume()
+    }
+    private func pruneArchiveDir(_ dir:URL, keep:Int=20){
+        guard let list=try? fm.contentsOfDirectory(at:dir, includingPropertiesForKeys:[.contentModificationDateKey], options:[.skipsHiddenFiles]),
+              list.count > keep else { return }
+        let sorted=list.sorted {
+            let d0=(try? $0.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let d1=(try? $1.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return d0 > d1
+        }
+        for old in sorted.dropFirst(keep) { try? fm.removeItem(at:old) }
+    }
+    private func archiveInboxFile(_ url:URL, subdir:String, errorText:String?=nil){
+        let dir=inboxDir.appendingPathComponent(subdir)
+        try? fm.createDirectory(at:dir, withIntermediateDirectories:true)
+        let stamp=Int(Date().timeIntervalSince1970)
+        let base=url.deletingPathExtension().lastPathComponent
+        let dst=dir.appendingPathComponent("\(stamp)-\(base).json")
+        do {
+            try fm.moveItem(at:url, to:dst)
+        } catch {
+            try? fm.removeItem(at:url)
+        }
+        if let err=errorText, !err.isEmpty {
+            let errURL=dir.appendingPathComponent("\(stamp)-\(base).error.txt")
+            try? err.data(using:.utf8)?.write(to:errURL, options:.atomic)
+        }
+        pruneArchiveDir(dir, keep:24)
+    }
+    private func pdfBoxRect(_ box:Dict, on page:PDFPage)->CGRect? {
+        let num:(Any?)->CGFloat? = { ($0 as? NSNumber).map { CGFloat($0.doubleValue) } }
+        guard let x0=num(box["x"]), let y0=num(box["y"]), let w0=num(box["w"]), let h0=num(box["h"]) else { return nil }
+        let x=max(0, min(1, x0)), y=max(0, min(1, y0))
+        let w=max(0, min(1 - x, w0)), h=max(0, min(1 - y, h0))
+        guard w >= 0.005 && h >= 0.005 else { return nil }
+        let disp=page.bounds(for:.cropBox).applying(page.transform(for:.cropBox))
+        let r=CGRect(x:disp.minX + x*disp.width, y:disp.maxY - (y + h)*disp.height, width:w*disp.width, height:h*disp.height).intersection(disp)
+        return (r.width >= 2 && r.height >= 2) ? r : nil
+    }
+    private func cropPDFBoxOffline(page:PDFPage, box:Dict) throws -> (file:String, caption:String) {
+        guard let crop=pdfBoxRect(box, on:page) else { throw fail("PDF 框选矩形无效") }
+        let tr=page.transform(for:.cropBox)
+        let disp=page.bounds(for:.cropBox).applying(tr)
+        let scale=max(1.0, min(3.0, min(1400.0/crop.width, 1400.0/crop.height)))
+        let pxW=max(1, Int(ceil(crop.width*scale))), pxH=max(1, Int(ceil(crop.height*scale)))
+        guard let rep=NSBitmapImageRep(
+            bitmapDataPlanes:nil, pixelsWide:pxW, pixelsHigh:pxH,
+            bitsPerSample:8, samplesPerPixel:4, hasAlpha:true, isPlanar:false,
+            colorSpaceName:.deviceRGB, bytesPerRow:0, bitsPerPixel:0
+        ), let ctx=NSGraphicsContext(bitmapImageRep:rep) else { throw fail("无法创建 PDF 框选截图画布") }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current=ctx
+        let cg=ctx.cgContext
+        cg.setFillColor(NSColor.white.cgColor)
+        cg.fill(CGRect(x:0, y:0, width:CGFloat(pxW), height:CGFloat(pxH)))
+        cg.scaleBy(x:scale, y:scale)
+        cg.translateBy(x:-(crop.minX - disp.minX), y:-(crop.minY - disp.minY))
+        page.draw(with:.cropBox, to:cg)
+        NSGraphicsContext.restoreGraphicsState()
+        guard let png=rep.representation(using:.png, properties:[:]) else { throw fail("无法编码 PDF 框选截图") }
+        let saved=try storeShotData(png)
+        let file=saved["file"] as? String ?? ""
+        let pageCrop=crop.applying(tr.inverted())
+        let rawCap=(page.selection(for:pageCrop)?.string ?? "").replacingOccurrences(of:"\\s+", with:" ", options:.regularExpression).trimmingCharacters(in:.whitespacesAndNewlines)
+        return (file, String(rawCap.prefix(80)))
+    }
+    private func collapseWhitespace(_ s:String)->(text:String, map:[Int]) {
+        var out=""
+        var map:[Int]=[]
+        var prevSpace=false
+        let utf16=Array(s.utf16)
+        for (i, u) in utf16.enumerated() {
+            let isSpace=(u == 32 || u == 9 || u == 10 || u == 13 || u == 0x00A0 || u == 0x3000)
+            if isSpace {
+                if !prevSpace && !out.isEmpty {
+                    out.append(" ")
+                    map.append(i)
+                }
+                prevSpace=true
+            } else {
+                if let sc=UnicodeScalar(u) {
+                    out.append(Character(sc))
+                    map.append(i)
+                }
+                prevSpace=false
+            }
+        }
+        return (out, map)
+    }
+    private func partsFromPDFSelection(_ sel:PDFSelection, pdf:PDFDocument)->(page:Int, parts:[Dict])? {
+        var parts:[Dict]=[]
+        var firstPage=0
+        for line in sel.selectionsByLine() {
+            guard let pg=line.pages.first else { continue }
+            let idx=pdf.index(for:pg)
+            guard idx != NSNotFound else { continue }
+            let pno=idx + 1
+            let r=line.bounds(for:pg)
+            guard r.width >= 0.5 && r.height >= 0.5 else { continue }
+            if firstPage == 0 { firstPage=pno }
+            parts.append(["num":pno, "x":Double(r.minX), "y":Double(r.minY), "w":Double(r.width), "h":Double(r.height)])
+        }
+        return parts.isEmpty ? nil : (firstPage, parts)
+    }
+    private func locatePDFQuote(pdf:PDFDocument, quote:String, pageHint:Int?, prefix:String, suffix:String)->(page:Int, parts:[Dict])? {
+        let trimmed=quote.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        func matchOnPage(_ pno:Int)->(page:Int, parts:[Dict])? {
+            guard pno >= 1 && pno <= pdf.pageCount, let pg=pdf.page(at:pno - 1), let text=pg.string, !text.isEmpty else { return nil }
+            let ns=text as NSString
+            let direct=ns.range(of:trimmed, options:[.caseInsensitive])
+            if direct.location != NSNotFound, let sel=pg.selection(for:direct), let res=partsFromPDFSelection(sel, pdf:pdf) {
+                return res
+            }
+            let normDoc=collapseWhitespace(text)
+            let normQ=collapseWhitespace(trimmed).text
+            guard !normQ.isEmpty else { return nil }
+            let nns=normDoc.text as NSString
+            let hit=nns.range(of:normQ, options:[.caseInsensitive])
+            if hit.location != NSNotFound && hit.location + hit.length <= normDoc.map.count {
+                let lo=normDoc.map[hit.location]
+                let hi=normDoc.map[hit.location + hit.length - 1] + 1
+                if hi > lo && hi <= ns.length,
+                   let sel=pg.selection(for:NSRange(location:lo, length:hi - lo)),
+                   let res=partsFromPDFSelection(sel, pdf:pdf) {
+                    return res
+                }
+            }
+            return nil
+        }
+        if let hint=pageHint, let res=matchOnPage(hint) { return res }
+        let hits=pdf.findString(trimmed, withOptions:[.caseInsensitive])
+        if !hits.isEmpty {
+            var bestSel=hits[0]
+            if !prefix.isEmpty || !suffix.isEmpty {
+                var bestScore = -1
+                for h in hits {
+                    guard let pg=h.pages.first, let full=pg.string else { continue }
+                    let r=(full as NSString).range(of:h.string ?? trimmed, options:[.caseInsensitive])
+                    var score=0
+                    if r.location != NSNotFound {
+                        let preLo=max(0, r.location - 40)
+                        let pre=(full as NSString).substring(with:NSRange(location:preLo, length:r.location - preLo))
+                        let sufEnd=min((full as NSString).length, r.location + r.length + 40)
+                        let suf=(full as NSString).substring(with:NSRange(location:r.location + r.length, length:sufEnd - (r.location + r.length)))
+                        if !prefix.isEmpty && pre.contains(prefix.suffix(min(12, prefix.count))) { score += 2 }
+                        if !suffix.isEmpty && suf.contains(suffix.prefix(min(12, suffix.count))) { score += 2 }
+                    }
+                    if let hint=pageHint, pdf.index(for:pg) + 1 == hint { score += 1 }
+                    if score > bestScore { bestScore=score; bestSel=h }
+                }
+            }
+            if let res=partsFromPDFSelection(bestSel, pdf:pdf) { return res }
+        }
+        for pno in 1...pdf.pageCount {
+            if let res=matchOnPage(pno) { return res }
+        }
+        return nil
+    }
+    private func drainAiInbox(docs:[Dict])->[Dict] {
+        try? fm.createDirectory(at:inboxDir, withIntermediateDirectories:true)
+        guard let urls=try? fm.contentsOfDirectory(at:inboxDir, includingPropertiesForKeys:[.isRegularFileKey,.fileSizeKey], options:[.skipsHiddenFiles]) else {
+            return []
+        }
+        let jsonURLs=urls.filter { url in
+            guard url.pathExtension.lowercased() == "json", !url.lastPathComponent.hasSuffix(".tmp") else { return false }
+            let vals=try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey])
+            return vals?.isRegularFile == true && (vals?.fileSize ?? 0) <= 10 * 1024 * 1024
+        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var resolvedPacks:[Dict]=[]
+        var pdfCache=[String:PDFDocument]()
+        for url in jsonURLs {
+            guard let raw=try? Data(contentsOf:url),
+                  let obj=try? JSONSerialization.jsonObject(with:raw) as? Dict else {
+                archiveInboxFile(url, subdir:"failed", errorText:"JSON 解析失败")
+                continue
+            }
+            guard (obj["schema"] as? String) == "recall-ai-annotations/v1",
+                  let rawItems=obj["items"] as? [Dict], !rawItems.isEmpty else {
+                archiveInboxFile(url, subdir:"failed", errorText:"缺少 schema=recall-ai-annotations/v1 或 items 为空")
+                continue
+            }
+            let reqID=(obj["docId"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+            let reqTitle=(obj["docTitle"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+            let targetDoc:Dict? = docs.first { ($0["id"] as? String) == reqID && !reqID.isEmpty }
+                ?? docs.first { !reqTitle.isEmpty && ($0["title"] as? String) == reqTitle }
+            guard let doc=targetDoc, let docID=doc["id"] as? String else {
+                archiveInboxFile(url, subdir:"failed", errorText:"书架中未找到目标文档（docId=\(reqID), docTitle=\(reqTitle)）")
+                continue
+            }
+            let kind=doc["kind"] as? String ?? "html"
+            let batch=(obj["batch"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines)
+            let batchID=(batch?.isEmpty == false ? batch! : url.deletingPathExtension().lastPathComponent)
+            var outItems:[Dict]=[]
+            for item in rawItems {
+                var enriched=item
+                let type=((item["type"] as? String) ?? (item["style"] as? String) ?? "highlight").lowercased()
+                if kind == "pdf" {
+                    let pdf:PDFDocument? = pdfCache[docID] ?? {
+                        guard let srcURL=try? source(docID), let loaded=PDFDocument(url:srcURL) else { return nil }
+                        pdfCache[docID]=loaded
+                        return loaded
+                    }()
+                    if let pdf=pdf {
+                        let pageHint=(item["page"] as? NSNumber)?.intValue
+                        if type == "box", let rect=(item["rect"] as? Dict) ?? (item["box"] as? Dict) {
+                            let pno=max(1, min(pdf.pageCount, pageHint ?? 1))
+                            if let pg=pdf.page(at:pno - 1) {
+                                let normNum:(Any?)->Double = { ($0 as? NSNumber)?.doubleValue ?? 0 }
+                                let bx=max(0, min(1, normNum(rect["x"])))
+                                let by=max(0, min(1, normNum(rect["y"])))
+                                let bw=max(0, min(1 - bx, normNum(rect["w"])))
+                                let bh=max(0, min(1 - by, normNum(rect["h"])))
+                                if bw >= 0.005 && bh >= 0.005 {
+                                    let normBox:Dict=["x":bx, "y":by, "w":bw, "h":bh]
+                                    enriched["page"]=pno
+                                    enriched["box"]=normBox
+                                    if let shot=try? cropPDFBoxOffline(page:pg, box:normBox) {
+                                        if !shot.file.isEmpty { enriched["image"]=shot.file }
+                                        if (enriched["quote"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ?? true {
+                                            enriched["quote"]=shot.caption.isEmpty ? "AI 框选" : shot.caption
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let quote=item["quote"] as? String, !quote.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+                            let prefix=item["prefix"] as? String ?? ""
+                            let suffix=item["suffix"] as? String ?? ""
+                            if let loc=locatePDFQuote(pdf:pdf, quote:quote, pageHint:pageHint, prefix:prefix, suffix:suffix) {
+                                enriched["page"]=loc.page
+                                enriched["parts"]=loc.parts
+                                enriched["geom"]=2
+                            }
+                        }
+                    }
+                }
+                outItems.append(enriched)
+            }
+            resolvedPacks.append([
+                "docId": docID,
+                "kind": kind,
+                "batch": batchID,
+                "replaceBatch": (obj["replaceBatch"] as? Bool) ?? false,
+                "file": url.lastPathComponent,
+                "items": outItems
+            ])
+            archiveInboxFile(url, subdir:"processed")
+        }
+        return resolvedPacks
+    }
     func syncPerDocNotePacks(_ lib:Dict, onlyDocID:String?=nil){
         guard let docs=lib["docs"] as? [Dict] else { return }
         let notes=lib["notes"] as? [Dict] ?? []
@@ -285,7 +568,7 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                 let img=n["image"] as? String ?? ""
                 let imgPath = !img.isEmpty ? shots.appendingPathComponent(img).path : ""
                 let ts=(n["time"] as? NSNumber).map { iso.string(from:Date(timeIntervalSince1970:$0.doubleValue/1000.0)) } ?? ""
-                return [
+                var mapped:Dict=[
                     "id": n["id"] as? String ?? "",
                     "doc": id,
                     "label": n["label"] as? String ?? "",
@@ -300,8 +583,13 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                     "tags": n["tags"] as? [String] ?? [],
                     "image": img,
                     "imagePath": imgPath,
+                    "source": n["source"] as? String ?? "",
                     "time": ts
                 ]
+                if let batch=n["aiBatch"] as? String, !batch.isEmpty { mapped["aiBatch"]=batch }
+                if let box=n["box"] as? Dict { mapped["box"]=box }
+                if let aiBox=n["aiBox"] as? Dict { mapped["aiBox"]=aiBox }
+                return mapped
             }
             let updatedAt=(d["updatedAt"] as? NSNumber).map { iso.string(from:Date(timeIntervalSince1970:$0.doubleValue/1000.0)) } ?? ""
             let body:Dict=[
@@ -309,7 +597,8 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                 "paths": [
                     "source": srcURL.path,
                     "notes": noteURL.path,
-                    "shotsDir": shots.path
+                    "shotsDir": shots.path,
+                    "inboxDir": inboxDir.path
                 ],
                 "document": [
                     "id": id,
@@ -768,6 +1057,7 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         win.registerForDraggedTypes([.fileURL])
         viewer.registerForDraggedTypes([.fileURL])
         let onDrop: ([URL]) -> Void = { [weak self] urls in self?.importFiles(urls) }
+        watchInbox()
         let onDragState: (Bool) -> Void = { [weak self] active in
             self?.emit("dragOverlay", ["active": active])
         }
@@ -893,9 +1183,10 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
     }
     func windowShouldClose(_ sender:NSWindow)->Bool { NSApp.terminate(nil); return false }
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
-        if !ready || closed {stopWatchingHTML();return .terminateNow}
+        if !ready || closed {stopWatchingHTML();stopWatchingInbox();return .terminateNow}
         if quitting {return .terminateLater}
         stopWatchingHTML()
+        stopWatchingInbox()
         quitting=true
         web.callAsyncJavaScript("return await window.finishSession?.()",arguments:[:],in:nil,in:.page){result in
             var ok=false
@@ -1033,9 +1324,16 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                             "source": srcURL.path,
                             "notes": noteURL.path,
                             "shotsDir": shots.path,
+                            "inboxDir": inboxDir.path,
                             "editable": editable
                         ], nil)
                     }
+                }
+            case "pollInbox":
+                let docs=(m["docs"] as? [Dict]) ?? []
+                storage.async { [weak self] in
+                    let packs=self?.drainAiInbox(docs:docs) ?? []
+                    DispatchQueue.main.async { replyHandler(packs, nil) }
                 }
             case "revealFile":
                 let srcURL=try source(id)

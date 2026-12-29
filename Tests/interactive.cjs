@@ -1,7 +1,7 @@
-// Verify offline sandboxed interactive HTML mode: script execution, localStorage
-// persistence, CSV blob/data download bridge, clipboard, find, zoom, theme,
-// scroll progress, mode toggle, and strict parent-origin isolation.
-const fs = require('node:fs')
+// Verify unified interactive+annotation HTML experience and AI annotation/box inbox flow:
+// script execution, localStorage persistence, CSV blob/data download bridge,
+// clipboard, find, zoom, theme, in-place highlighting + cloze + DOM mutation
+// preservation, AI text highlights + AI CSS-selector boxes + filter + clear.
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const assert = require('node:assert/strict')
@@ -18,13 +18,16 @@ const quizHTML = `<!doctype html>
   <title>英语默写练习</title>
   <style>
     body { font-family: -apple-system, sans-serif; padding: 24px; min-height: 1800px; }
-    .ok { color: green; }
-    .bad { color: red; }
+    .card { padding: 12px; border: 1px solid #ddd; border-radius: 8px; margin: 12px 0; }
   </style>
 </head>
 <body>
   <h1 id="title">英语默写自测</h1>
-  <p>核心词条：<span id="clozeWord" data-cloze="1">放弃</span></p>
+  <p id="vocabLine">核心词条：brittle 表示脆性的，核心释义为<span id="clozeWord" data-cloze="1">放弃</span>。</p>
+  <section id="summaryCard" class="card">
+    <h2>高频考点总结</h2>
+    <p>热力学第二定律指出孤立系统的熵永不减少。</p>
+  </section>
   <div>
     <input id="q1" placeholder="输入 abandon" />
     <input id="q2" placeholder="输入 brittle" />
@@ -32,12 +35,10 @@ const quizHTML = `<!doctype html>
     <button id="exportBlobBtn" type="button">导出CSV(Blob)</button>
     <button id="exportDataBtn" type="button">导出CSV(Data)</button>
     <button id="copyBtn" type="button">复制成绩</button>
-    <button id="attackBtn" type="button">越权测试</button>
   </div>
   <p id="score">未作答</p>
   <p id="probe">static</p>
   <p id="themeEcho">light</p>
-  <p id="attackResult">pending</p>
   <p style="margin-top: 900px">远端查找关键词：thermodynamics</p>
   <script>
     const q1 = document.getElementById('q1')
@@ -79,16 +80,6 @@ const quizHTML = `<!doctype html>
     document.getElementById('copyBtn').addEventListener('click', async () => {
       await navigator.clipboard.writeText(scoreEl.textContent)
     })
-    document.getElementById('attackBtn').addEventListener('click', () => {
-      let blockedParent = false
-      let blockedWebkit = false
-      try { void window.parent.document.title } catch { blockedParent = true }
-      try { void window.parent.webkit.messageHandlers } catch { blockedWebkit = true }
-      // Attempt forged token message
-      window.parent.postMessage({ __shelf: 'wrong-token', type: 'clipboard', text: 'forged' }, '*')
-      document.getElementById('attackResult').textContent =
-        (blockedParent && blockedWebkit) ? 'isolated' : 'BREACH'
-    })
   </script>
 </body>
 </html>`
@@ -107,11 +98,17 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
 
     const exportsLog = []
     const clipboardLog = []
+    let queuedInbox = []
     await p.exposeFunction('readDoc', (id) =>
       id === 'quiz' ? quizHTML : plainHTML,
     )
     await p.exposeFunction('recordExport', (m) => exportsLog.push(m))
     await p.exposeFunction('recordCopy', (t) => clipboardLog.push(t))
+    await p.exposeFunction('drainMockInbox', () => {
+      const out = queuedInbox
+      queuedInbox = []
+      return out
+    })
 
     await p.addInitScript(() => {
       let data = {
@@ -133,6 +130,7 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
               }
               if (m.cmd === 'html') return window.readDoc(m.id)
               if (m.cmd === 'watchHTML' || m.cmd === 'keys') return true
+              if (m.cmd === 'pollInbox') return window.drainMockInbox()
               if (m.cmd === 'importPaths') {
                 return [{ kind: 'html', id: 'plain', title: '纯静态页', course: '英语' }]
               }
@@ -143,6 +141,12 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
               if (m.cmd === 'copyText') {
                 await window.recordCopy(m.text)
                 return true
+              }
+              if (m.cmd === 'cropWebShot') {
+                return {
+                  file: 'a'.repeat(64) + '.png',
+                  dataURL: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+                }
               }
               throw Error('unexpected cmd: ' + m.cmd)
             },
@@ -165,37 +169,65 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     await p.waitForFunction(() => ctx?.ready)
     await p.click('#back')
 
-    // 1. Plain HTML has no interactive toggle button
-    await p.click('[data-open="plain"]')
-    await p.waitForFunction(() => ctx?.ready)
-    assert(await p.locator('#htmlMode').isHidden(), 'plain html hides #htmlMode')
-    await p.click('#back')
+    // 1. No split #htmlMode button exists anywhere
+    assert.equal(await p.locator('#htmlMode').count(), 0, '#htmlMode toggle removed')
 
-    // 2. Scripted HTML opens directly in offline interactive sandbox mode (no extra click)
+    // 2. Scripted HTML opens with full JS interactivity AND full annotation toolbar
     await p.click('[data-open="quiz"]')
     await p.waitForFunction(() => ctx?.ready)
-    assert(await p.locator('#htmlMode').isVisible(), 'scripted html shows #htmlMode')
-    assert.equal(await p.locator('#htmlMode').getAttribute('aria-pressed'), 'false')
+    assert(await p.locator('#tools').isVisible(), 'annotation toolbar visible on scripted HTML')
+    assert(await p.locator('#cloze').isVisible(), 'cloze button visible on scripted HTML')
     const frame = p.frameLocator('#paper iframe')
-    assert(
-      await p.locator('#reader').evaluate((el) => el.classList.contains('interactive')),
-      'reader opens directly in interactive class',
-    )
-    const sandboxAttr = await p.locator('#paper iframe').getAttribute('sandbox')
-    assert(
-      sandboxAttr && sandboxAttr.includes('allow-scripts') && !sandboxAttr.includes('allow-same-origin'),
-      'sandbox excludes allow-same-origin: ' + sandboxAttr,
-    )
     assert.equal(await frame.locator('#probe').textContent(), 'interactive-ran')
 
-    // 4. Auto-grading + localStorage persistence across reopen
+    // 3. Auto-grading + localStorage persistence + native controls stay interactive
     await frame.locator('#q1').fill('abandon')
     await frame.locator('#q2').fill('brittle')
     await frame.locator('#gradeBtn').click()
     assert.equal(await frame.locator('#score').textContent(), '得分 2/2')
     await p.waitForFunction(() => book?.sandboxStorage?.directKey === 'ok-prop')
 
-    // 5. Export CSV via detached <a download> blob: and data: URLs
+    // 4. Direct highlighting + cloze recitation on the LIVE interactive page
+    await p.evaluate(() => {
+      const f = document.querySelector('#paper iframe')
+      const doc = f.contentDocument
+      const pEl = doc.getElementById('vocabLine')
+      const tn = pEl.firstChild
+      const r = doc.createRange()
+      r.setStart(tn, 5)
+      r.setEnd(tn, 12)
+      const s = f.contentWindow.getSelection()
+      s.removeAllRanges()
+      s.addRange(r)
+      doc.dispatchEvent(new MouseEvent('mouseup', { button: 0, bubbles: true }))
+    })
+    await p.click('#mark')
+    assert.equal(await frame.locator('mark[data-shelf]').count(), 1, 'manual highlight painted on interactive HTML')
+
+    // Cloze mode works on interactive HTML too
+    await p.click('#cloze')
+    assert(
+      await frame.locator('html').evaluate((el) => el.classList.contains('shelf-cloze')),
+      'cloze mode activates on interactive HTML',
+    )
+    await frame.locator('#clozeWord').click()
+    assert(
+      await frame.locator('#clozeWord').evaluate((el) => el.classList.contains('shelf-revealed')),
+      'clicking data-cloze reveals answer on interactive HTML',
+    )
+    await p.click('#cloze')
+
+    // 5. Re-running interactive JS keeps existing manual highlight intact
+    await frame.locator('#q2').fill('wrong')
+    await frame.locator('#gradeBtn').click()
+    assert.equal(await frame.locator('#score').textContent(), '得分 1/2')
+    await p.waitForTimeout(150)
+    assert.equal(await frame.locator('mark[data-shelf]').count(), 1, 'highlight survives interactive DOM update')
+    await frame.locator('#q2').fill('brittle')
+    await frame.locator('#gradeBtn').click()
+    assert.equal(await frame.locator('#score').textContent(), '得分 2/2')
+
+    // 6. Export CSV via detached <a download> blob: and data: URLs + clipboard
     await frame.locator('#exportBlobBtn').click()
     await frame.locator('#exportDataBtn').click()
     await p.waitForTimeout(250)
@@ -204,69 +236,106 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     const csv0 = Buffer.from(exportsLog[0].base64, 'base64').toString('utf8')
     assert(csv0.includes('abandon,abandon') && csv0.includes('brittle,brittle'), 'blob csv content: ' + csv0)
     assert.equal(exportsLog[1].name, 'data成绩.csv')
-    const csv1 = Buffer.from(exportsLog[1].base64, 'base64').toString('utf8')
-    assert.equal(csv1, 'a,b\n1,2')
-
-    // 6. Clipboard bridge
+    assert.equal(Buffer.from(exportsLog[1].base64, 'base64').toString('utf8'), 'a,b\n1,2')
     await frame.locator('#copyBtn').click()
     await p.waitForTimeout(120)
     assert.deepEqual(clipboardLog, ['得分 2/2'])
 
-    // 7. Strict parent-origin isolation + forged token rejection
-    await frame.locator('#attackBtn').click()
-    assert.equal(await frame.locator('#attackResult').textContent(), 'isolated')
-    await p.waitForTimeout(120)
-    assert.deepEqual(clipboardLog, ['得分 2/2'], 'forged postMessage ignored')
-
-    // 8. Theme sync, zoom, and in-page find
+    // 7. Theme sync, crisp vector zoom, and in-page find
     await p.click('#readerTheme')
-    await p.waitForFunction(
-      async () => true,
-    )
     await p.waitForTimeout(120)
     const themeVal = await frame.locator('#themeEcho').textContent()
-    assert(themeVal === 'sepia' || themeVal === 'dark', 'theme synced to sandbox: ' + themeVal)
+    assert(themeVal === 'sepia' || themeVal === 'dark', 'theme synced: ' + themeVal)
 
-    await p.evaluate(() => changeZoom(1.25))
-    await p.waitForTimeout(120)
-    const zoomStyle = await frame.locator('html').evaluate((el) => el.style.zoom)
-    assert.equal(zoomStyle, '1.25', 'zoom synced to sandbox')
+    await p.evaluate(() => changeZoom(1.5))
+    await p.waitForFunction(() => book.zoom === 1.5)
+    const zoomCheck = await frame.locator('body').evaluate((el) => ({
+      zoom: el.style.zoom,
+      transform: el.style.transform,
+      overflow: el.ownerDocument.documentElement.scrollWidth - el.ownerDocument.documentElement.clientWidth,
+    }))
+    assert.equal(zoomCheck.zoom, '1.5', 'interactive HTML uses crisp CSS zoom')
+    assert.equal(zoomCheck.transform, '', 'interactive HTML avoids transform scale blur')
+    assert(zoomCheck.overflow <= 1, 'interactive HTML zoom zero horizontal overflow')
     await p.evaluate(() => changeZoom(1))
+    await p.waitForFunction(() => book.zoom === 1)
 
     await p.click('#find')
     await p.fill('#htmlFindText', 'thermodynamics')
     await p.waitForFunction(() => document.getElementById('htmlFindCount')?.textContent === '1/1')
     await p.click('#htmlFindClose')
 
-    // 9. Return to shelf and reopen -> stays in interactive mode & restores localStorage
+    // 8. AI Inbox: inject HTML text highlight + HTML CSS-selector box
+    queuedInbox = [
+      {
+        docId: 'quiz',
+        kind: 'html',
+        batch: 'exam-prep-1',
+        replaceBatch: false,
+        items: [
+          {
+            type: 'highlight',
+            quote: '热力学第二定律指出孤立系统的熵永不减少',
+            color: '蓝色',
+            mastery: 'hard',
+            text: '核心考纲必背结论',
+            tags: ['考点'],
+          },
+          {
+            type: 'box',
+            selector: '#summaryCard',
+            quote: '高频考点总结',
+            color: '橙色',
+            text: 'AI 框选了整张考点卡片',
+          },
+        ],
+      },
+    ]
+    await p.evaluate(() => window.nativeAction('aiInbox', {}))
+    await p.waitForFunction(() => db.notes.filter((n) => n.source === 'ai').length === 2)
+    assert.equal(await frame.locator('mark[data-shelf]').count(), 2, 'manual + AI text highlights both rendered')
+    assert.equal(await frame.locator('#summaryCard.shelf-ai-box[data-shelf]').count(), 1, 'AI box selector outlined')
+    const boxStyle = await frame.locator('#summaryCard').evaluate((el) => {
+      const cs = el.ownerDocument.defaultView.getComputedStyle(el)
+      return { outlineStyle: cs.outlineStyle, bg: cs.backgroundColor }
+    })
+    assert.equal(boxStyle.outlineStyle, 'dashed', 'AI box keeps dashed outline')
+    const alphaMatch = boxStyle.bg.match(/\/\s*([\d.]+)\)|,\s*([\d.]+)\)$/)
+    const boxAlpha = alphaMatch ? parseFloat(alphaMatch[1] || alphaMatch[2]) : 1
+    assert(
+      boxAlpha <= 0.15,
+      'AI box keeps subtle tint rather than opaque 54% highlight fill: ' + boxStyle.bg,
+    )
+
+    // Open notes panel -> AI badge, AI filter, and clear AI button work while keeping manual note
+    await p.click('#panel')
+    assert.equal(await p.locator('#notes .aiTag').count(), 2, 'AI tags rendered in notes panel')
+    assert(await p.locator('#notes .clearAiBtn').isVisible(), 'clear AI button visible')
+    await p.selectOption('#notes select', 'ai')
+    assert.equal(await p.locator('#notes .note').count(), 2, 'AI filter shows only AI notes')
+    await p.selectOption('#notes select', 'all')
+    assert.equal(await p.locator('#notes .note').count(), 3, 'all filter shows manual + AI notes')
+
+    await p.click('#notes .clearAiBtn')
+    await p.click('#ok')
+    await p.waitForFunction(() => db.notes.filter((n) => n.source === 'ai').length === 0)
+    assert.equal(await p.locator('#notes .note').count(), 1, 'manual note preserved after clearing AI notes')
+    assert(await p.locator('#notes .clearAiBtn').isHidden(), 'clear AI button hides when no AI notes')
+
+    // 9. Return to shelf and reopen -> localStorage and manual highlight both persist
     await p.click('#back')
     await p.click('[data-open="quiz"]')
     await p.waitForFunction(() => ctx?.ready)
-    assert(
-      await p.locator('#reader').evaluate((el) => el.classList.contains('interactive')),
-      'interactive mode remembered',
-    )
     assert.equal(await frame.locator('#score').textContent(), '得分 2/2', 'localStorage restored across reopen')
     assert.equal(await frame.locator('#q1').inputValue(), 'abandon')
+    assert.equal(await frame.locator('mark[data-shelf]').count(), 1, 'manual highlight restored across reopen')
 
-    // 10. Toggle to static annotation mode -> scripts stripped, storage stays intact
-    await p.click('#htmlMode')
-    await p.waitForFunction(
-      () => document.getElementById('htmlMode')?.getAttribute('aria-pressed') === 'true',
-    )
-    assert.equal(await frame.locator('#probe').textContent(), 'static')
-    assert.equal(await frame.locator('script').count(), 0, 'static mode strips scripts')
-
-    // Return to interactive mode & verify exportHTML from interactive mode does not throw
-    await p.click('#htmlMode')
-    await p.waitForFunction(
-      () => document.getElementById('htmlMode')?.getAttribute('aria-pressed') === 'false',
-    )
+    // 10. exportHTML strips scripts safely while preserving marks
     const exportedHtml = await p.evaluate(() => ctx.exportHTML('<section>笔记</section>', ''))
     assert(exportedHtml.includes('英语默写自测') && !exportedHtml.includes('<script'), 'exportHTML sanitizes safely')
 
     assert.deepEqual(errors, [], 'no page errors: ' + errors.join('; '))
-    console.log('Interactive offline sandbox mode passed all checks')
+    console.log('Unified interactive+annotation & AI inbox passed all checks')
   } finally {
     await browser.close()
   }

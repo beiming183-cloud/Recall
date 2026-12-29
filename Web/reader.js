@@ -154,14 +154,13 @@ function hasExecutableScript(raw) {
     }
   }
   if (!found) return false
-  // Built-in material workbooks and host-managed study-sidebar handouts stay static.
+  // Built-in material workbooks keep host-managed course.js bindings.
   if (
-    (/id=["']wrap["']/.test(raw) &&
-      /id=["']side["']/.test(raw) &&
-      /id=["']chapter["']/.test(raw) &&
-      /data-ch=/.test(raw) &&
-      /data-mode=["']2["']/.test(raw)) ||
-    (/data-study-layout\b/.test(raw) && /data-study-sidebar\b/.test(raw))
+    /id=["']wrap["']/.test(raw) &&
+    /id=["']side["']/.test(raw) &&
+    /id=["']chapter["']/.test(raw) &&
+    /data-ch=/.test(raw) &&
+    /data-mode=["']2["']/.test(raw)
   )
     return false
   return true
@@ -174,7 +173,7 @@ function safeInlineJson(value) {
     .replaceAll('\u2028', '\\u2028')
     .replaceAll('\u2029', '\\u2029')
 }
-function buildInteractiveHTML(raw, token, initialStorage, opts = {}) {
+function buildInteractiveHTML(raw, token, initialStorage, initTheme) {
   const cleanStore = {}
   if (initialStorage && typeof initialStorage === 'object') {
     for (const [k, v] of Object.entries(initialStorage)) {
@@ -184,23 +183,19 @@ function buildInteractiveHTML(raw, token, initialStorage, opts = {}) {
   const boot = {
     token,
     storage: cleanStore,
-    theme: opts.theme || 'light',
-    zoom: Number.isFinite(opts.zoom) && opts.zoom > 0 ? opts.zoom : 1,
-    font: Number.isFinite(opts.font) && opts.font > 0 ? opts.font : 100,
-    scrollTop: Number.isFinite(opts.scrollTop) ? Math.max(0, opts.scrollTop) : 0,
+    theme: initTheme || 'light',
   }
   const csp =
     '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\' blob: data:; style-src \'unsafe-inline\' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; worker-src blob:; connect-src blob: data:; form-action \'self\' javascript:; base-uri \'none\'">'
-  const findStyle =
-    '<style data-shelf-sandbox="1">::highlight(shelf-find){background-color:rgba(250,216,89,0.40);color:inherit}::highlight(shelf-find-active){background-color:rgba(245,158,11,0.56);color:#111}</style>'
   const shim =
     '<' +
     'script>(function(){' +
     'const B=' +
     safeInlineJson(boot) +
     ';const T=B.token;' +
+    'try{const r=document.documentElement;if(r){r.dataset.shelfTheme=B.theme||"light";r.style.colorScheme=B.theme==="dark"?"dark":"light"}}catch(_){}' +
     'const send=(m)=>{try{window.parent.postMessage(Object.assign({__shelf:T},m),"*")}catch(_){}};' +
-    // Proxy-backed Storage shim so localStorage/sessionStorage work synchronously in opaque sandbox origin.
+    // Per-document isolated Storage shim synced back to book.sandboxStorage.
     'function makeStorage(seed,persist){' +
     'const map=Object.create(null);' +
     'if(seed)for(const k of Object.keys(seed))map[k]=String(seed[k]);' +
@@ -229,7 +224,7 @@ function buildInteractiveHTML(raw, token, initialStorage, opts = {}) {
     'const ls=makeStorage(B.storage,true),ss=makeStorage(null,false);' +
     'try{Object.defineProperty(window,"localStorage",{configurable:true,get:()=>ls})}catch(_){}' +
     'try{Object.defineProperty(window,"sessionStorage",{configurable:true,get:()=>ss})}catch(_){}' +
-    // Clipboard writeText bridge for opaque sandbox origin.
+    // Clipboard writeText bridge.
     'try{const cb={writeText:(text)=>{send({type:"clipboard",text:String(text??"")});return Promise.resolve()}};' +
     'if(navigator.clipboard&&typeof navigator.clipboard==="object"){try{navigator.clipboard.writeText=cb.writeText}catch(_){Object.defineProperty(navigator,"clipboard",{configurable:true,get:()=>cb})}}' +
     'else{Object.defineProperty(navigator,"clipboard",{configurable:true,get:()=>cb})}}catch(_){}' +
@@ -256,54 +251,13 @@ function buildInteractiveHTML(raw, token, initialStorage, opts = {}) {
     'const href=a.getAttribute("href")||a.href||"";' +
     'if(href.startsWith("blob:")||href.startsWith("data:")){e.preventDefault();exportHref(href,a.getAttribute("download"))}' +
     '},true);' +
-    // Theme, zoom, font, find, progress, and shortcut sync with host.
-    'function applyTheme(t){const root=document.documentElement;if(!root)return;root.dataset.shelfTheme=t||"light";root.style.colorScheme=t==="dark"?"dark":"light";try{window.dispatchEvent(new CustomEvent("shelf-theme",{detail:t||"light"}))}catch(_){}}' +
-    'function applyZoom(z){const root=document.documentElement;if(!root)return;root.style.zoom=Math.abs(z-1)<0.001?"":String(z);queueProgress()}' +
-    'function applyFont(f){const root=document.documentElement;if(!root)return;root.style.fontSize=Math.abs(f-100)<0.5?"":f+"%";queueProgress()}' +
-    'let pTimer=0;function reportProgress(){pTimer=0;const root=document.documentElement;const vh=Math.max(120,window.innerHeight||(root&&root.clientHeight)||600);const sh=Math.max(vh,(root&&root.scrollHeight)||0,(document.body&&document.body.scrollHeight)||0);send({type:"progress",top:Math.max(0,window.scrollY||0),height:sh,client:vh})}' +
-    'function queueProgress(){if(!pTimer)pTimer=setTimeout(reportProgress,60)}' +
-    'window.addEventListener("scroll",queueProgress,{passive:true});' +
-    'window.addEventListener("resize",queueProgress,{passive:true});' +
-    'let fQuery="",fRanges=[],fIdx=-1;' +
-    'function paintFind(){const reg=window.CSS&&window.CSS.highlights;if(!reg)return;if(!fRanges.length){reg.delete("shelf-find");reg.delete("shelf-find-active");return}' +
-    'const pass=fRanges.filter((_,i)=>i!==fIdx);if(pass.length)reg.set("shelf-find",new Highlight(...pass));else reg.delete("shelf-find");' +
-    'if(fRanges[fIdx])reg.set("shelf-find-active",new Highlight(fRanges[fIdx]));else reg.delete("shelf-find-active")}' +
-    'function clearFind(){fQuery="";fRanges=[];fIdx=-1;paintFind()}' +
-    'function collectFind(q){if(!document.body||!q)return[];const needle=q.toLowerCase();const skip="script,style,template,noscript,svg,[hidden]";const out=[];const w=document.createTreeWalker(document.body,4);let n;while((n=w.nextNode())){if(!n.data)continue;const p=n.parentElement;if(!p||p.closest(skip))continue;const low=n.data.toLowerCase();if(low.length!==n.data.length)continue;for(let pos=0;(pos=low.indexOf(needle,pos))>=0;pos+=needle.length){const r=document.createRange();r.setStart(n,pos);r.setEnd(n,pos+needle.length);out.push(r)}}return out}' +
-    'function runFind(q,rev,step){if(!q){clearFind();send({type:"findResult",index:0,total:null});return}' +
-    'const stale=fRanges.length>0&&!(fRanges[0].startContainer&&fRanges[0].startContainer.isConnected);' +
-    'if(q!==fQuery||stale){fQuery=q;fRanges=collectFind(q);if(!fRanges.length){fIdx=-1;paintFind();send({type:"findResult",index:0,total:0});return}' +
-    'fIdx=rev?fRanges.length-1:Math.max(0,fRanges.findIndex((r)=>r.getBoundingClientRect().bottom>=40))}' +
-    'else if(fRanges.length&&step){fIdx=(fIdx+(rev?-1:1)+fRanges.length)%fRanges.length}' +
-    'paintFind();const cur=fRanges[fIdx];if(cur){for(let p=cur.startContainer.parentElement;p;p=p.parentElement)if(p.tagName==="DETAILS"&&!p.open)p.open=true;const rc=cur.getBoundingClientRect();if(rc.height||rc.width)window.scrollTo(window.scrollX,Math.max(0,window.scrollY+rc.top-Math.max(90,(window.innerHeight-rc.height)*0.44)));else cur.startContainer.parentElement&&cur.startContainer.parentElement.scrollIntoView({block:"center"})}' +
-    'send({type:"findResult",index:fIdx,total:fRanges.length})}' +
-    'window.addEventListener("message",(e)=>{const m=e.data;if(!m||typeof m!=="object"||m.__shelf!==T)return;' +
-    'if(m.type==="theme")applyTheme(m.theme);' +
-    'else if(m.type==="zoom")applyZoom(m.scale);' +
-    'else if(m.type==="font")applyFont(m.font);' +
-    'else if(m.type==="pageStep"){const vh=Math.max(120,window.innerHeight||600);window.scrollBy({top:(m.dir||1)*Math.round(vh*0.88),behavior:"smooth"});queueProgress()}' +
-    'else if(m.type==="scrollTo"){window.scrollTo(0,Math.max(0,m.top||0));queueProgress()}' +
-    'else if(m.type==="find")runFind(m.query,!!m.reverse,!!m.step);' +
-    'else if(m.type==="findClear")clearFind();' +
-    '});' +
-    'document.addEventListener("keydown",(e)=>{' +
-    'if(e.isComposing||e.keyCode===229)return;' +
-    'const mod=e.metaKey||e.ctrlKey;' +
-    'if(mod&&!e.altKey&&e.key.toLowerCase()==="f"){e.preventDefault();send({type:"shortcut",action:"find"});return}' +
-    'if(mod&&!e.altKey&&e.key.toLowerCase()==="g"){e.preventDefault();send({type:"shortcut",action:"findStep",shift:e.shiftKey});return}' +
-    'if(mod&&!e.altKey&&(e.key==="+"||e.key==="="||e.key==="-"||e.key==="0")){e.preventDefault();send({type:"shortcut",action:"zoom",key:e.key});return}' +
-    'if(e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==="Tab"){e.preventDefault();send({type:"shortcut",action:"tabStep",prev:e.shiftKey});return}' +
-    '},true);' +
-    'const readyInit=()=>{applyTheme(B.theme);if(B.zoom!==1)applyZoom(B.zoom);if(B.font!==100)applyFont(B.font);if(B.scrollTop>0)window.scrollTo(0,B.scrollTop);reportProgress()};' +
-    'if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",readyInit,{once:true});else readyInit();' +
-    'window.addEventListener("load",()=>{if(B.scrollTop>0&&window.scrollY<2)window.scrollTo(0,B.scrollTop);reportProgress()},{once:true});' +
     '})();<' +
     '/script>'
   const cleaned = raw.replace(
     /<meta\b[^>]*http-equiv\s*=\s*["']?Content-Security-Policy["']?[^>]*>/gi,
     '',
   )
-  const inject = csp + findStyle + shim
+  const inject = csp + shim
   if (/<head\b[^>]*>/i.test(cleaned)) {
     return cleaned.replace(/<head\b[^>]*>/i, (m) => m + inject)
   }
@@ -323,11 +277,9 @@ function htmlReader(b) {
     outlineAction = null,
     backStack = [],
     hasScript = false,
-    interactiveMode = false,
     sandboxToken = '',
     lastRawHtml = '',
-    sandboxScroll = { top: 0, height: 0, client: 600 },
-    sandboxPrompted = false
+    painting = false
   let mat = b.kind === 'material',
     studyRail = false,
     rail = mat,
@@ -346,6 +298,40 @@ function htmlReader(b) {
     playTime
   const q = (s) => d.querySelector(s),
     all = (s) => [...d.querySelectorAll(s)]
+  function rectIsZoomed() {
+    const z = b.zoom || 1
+    if (Math.abs(z - 1) < 1e-4 || !surface) return true
+    const ow = surface.offsetWidth
+    if (!ow) return true
+    const rw = surface.getBoundingClientRect().width
+    return Math.abs(rw - ow * z) < Math.abs(rw - ow)
+  }
+  function inSurface(target) {
+    if (!target || !surface) return false
+    if (target === surface) return true
+    if (target.nodeType) return surface.contains(target)
+    const c = target.commonAncestorContainer
+    return !!(c && surface.contains(c.nodeType === 1 ? c : c.parentElement))
+  }
+  function visRect(target) {
+    const r = target.getBoundingClientRect()
+    const z = b.zoom || 1
+    if (Math.abs(z - 1) < 1e-4 || rectIsZoomed() || !inSurface(target)) return r
+    const left = (r.left + w.scrollX) * z - w.scrollX
+    const top = (r.top + w.scrollY) * z - w.scrollY
+    const width = r.width * z
+    const height = r.height * z
+    return {
+      left,
+      top,
+      width,
+      height,
+      right: left + width,
+      bottom: top + height,
+      x: left,
+      y: top,
+    }
+  }
   const apiPage = () => course || w.StudyPage
   const label = () =>
     audio
@@ -360,7 +346,7 @@ function htmlReader(b) {
   function anchor() {
     let first
     for (const el of blocks()) {
-      const r = el.getBoundingClientRect()
+      const r = visRect(el)
       if (!r.height || r.bottom < Math.min(250, w.innerHeight * 0.36)) continue
       first = el
       break
@@ -368,7 +354,7 @@ function htmlReader(b) {
     return first
   }
   function position(el = anchor()) {
-    const y = el?.getBoundingClientRect().top
+    const y = el ? visRect(el).top : undefined
     return {
       top: w.scrollY,
       left: w.scrollX,
@@ -401,21 +387,12 @@ function htmlReader(b) {
     }
     const el = p.key ? d.getElementById(p.key) : blocks()[p.index]
     const to = el?.offsetHeight
-      ? w.scrollY + el.getBoundingClientRect().top - p.offset
+      ? w.scrollY + visRect(el).top - p.offset
       : p.top
     w.scrollTo(left, Math.max(0, to || 0))
   }
   function capture() {
-    if (stopped) return
-    if (interactiveMode) {
-      b.pos = {
-        top: sandboxScroll.top || 0,
-        left: 0,
-        label: b.title || '互动页面',
-      }
-      return
-    }
-    if (!d) return
+    if (stopped || !d) return
     b.pos = position()
     if (audio) {
       b.quiz = apiPage().state()
@@ -427,19 +404,9 @@ function htmlReader(b) {
     }
   }
   function point() {
-    if (interactiveMode || !d) {
-      const p = {
-        top: sandboxScroll.top || 0,
-        left: 0,
-        label: b.title || '互动页面',
-      }
-      return {
-        p,
-        quote: p.label,
-        label: '位置笔记',
-        page: null,
-        words: false,
-      }
+    if (!d) {
+      const p = { top: 0, left: 0, label: b.title || '阅读位置' }
+      return { p, quote: p.label, label: '位置笔记', page: null, words: false }
     }
     const p = position()
     return {
@@ -540,12 +507,16 @@ function htmlReader(b) {
     pointerInFrame = false
     if (stopped || e.button !== 0 || tool === 'textbox' || tool === 'erase')
       return
+    if (e?.target?.closest?.('input,textarea,select,option,button')) return
     const s = w.getSelection()
     if (!s.rangeCount || s.isCollapsed) return
     const r = s.getRangeAt(0),
       parent = r.commonAncestorContainer
     const el = parent.nodeType === 1 ? parent : parent.parentElement
-    if (el.closest('nav,aside,#bar,script,style')) return
+    if (
+      el.closest('nav,aside,#bar,script,style,input,textarea,select,option')
+    )
+      return
     const root = rootOf(el),
       range = rangeInfo(r, root)
     if (!range) return
@@ -568,7 +539,7 @@ function htmlReader(b) {
         words: !!el.closest('#words'),
         p: position(root),
       },
-      r.getBoundingClientRect(),
+      visRect(r),
     )
   }
   let clozeColor =
@@ -594,23 +565,57 @@ function htmlReader(b) {
       }
     }
   }
-  // Scale via transform on a viewport-reflowed logical width (available / z),
-  // matching browser pageZoom: components scale and wrap with zero horizontal
-  // scrollbar while keeping WebKit pointer and annotation coordinates exact.
+  // Scale via layout-level CSS zoom on a viewport-reflowed logical width so
+  // WebKit re-rasterizes glyphs crisply at every magnification; use a relative
+  // transform only during live pinch preview and commit back to pure CSS zoom.
   let zoomFrame, settleZoom, previewFrame, focus, zoomRequested, baseTransform, zoomPreview
   // WebKit rounds scroll offsets to pixels. Retain the exact focal point
   // until the reader scrolls, hits a boundary or moves the zoom gesture.
   let lastFocus
+  function captureBaseTransform() {
+    if (baseTransform || !surface || !w || !d) return
+    const style = surface.style
+    const cs = w.getComputedStyle(surface)
+    const maxW = parseFloat(cs.maxWidth)
+    const ml = parseFloat(cs.marginLeft) || 0
+    const mr = parseFloat(cs.marginRight) || 0
+    const cw = d.documentElement.clientWidth
+    const centered =
+      !rail &&
+      Number.isFinite(maxW) &&
+      maxW > 0 &&
+      maxW < cw - 4 &&
+      Math.abs(ml - mr) <= 2 &&
+      ml > 12
+    baseTransform = {
+      zoom: style.zoom,
+      transform: style.transform,
+      origin: style.transformOrigin,
+      bottom: style.marginBottom,
+      bottomPx: parseFloat(cs.marginBottom) || 0,
+      width: style.width,
+      maxWidth: style.maxWidth,
+      boxSizing: style.boxSizing,
+      marginLeft: style.marginLeft,
+      marginRight: style.marginRight,
+      origMaxW: Number.isFinite(maxW) && maxW > 0 ? maxW : Infinity,
+      centered,
+      padLeft: centered ? 0 : ml,
+      padRight: centered ? 0 : mr,
+    }
+  }
   function paintZoomPreview() {
     previewFrame = null
     if (!zoomPreview || stopped) return
+    // Snapshot clean layout styles before live pinch writes temporary transform.
+    captureBaseTransform()
     const ratio = zoomRequested / zoomPreview.z0
     const dx = zoomPreview.px - zoomPreview.rectLeft
     const dy = zoomPreview.py - zoomPreview.rectTop
-    const tx = zoomPreview.baseTx + dx * (1 - ratio)
-    const ty = dy * (1 - ratio)
+    const tx = (dx * (1 - ratio)) / zoomPreview.z0
+    const ty = (dy * (1 - ratio)) / zoomPreview.z0
     surface.style.transformOrigin = '0 0'
-    surface.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${zoomRequested})`
+    surface.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${ratio})`
   }
   function commitZoom() {
     if (!focus || stopped) return
@@ -629,7 +634,7 @@ function htmlReader(b) {
       widthBefore > 0 && Math.abs(surface.offsetWidth - widthBefore) > 1
     let scrollX = 0
     if (!noHorizOverflow) {
-      const rect = surface.getBoundingClientRect()
+      const rect = visRect(surface)
       scrollX = rail
         ? centerScroll()
         : Math.max(0, w.scrollX + rect.left + x * zoomRequested - px)
@@ -640,10 +645,10 @@ function htmlReader(b) {
     if (atTop) {
       scrollY = 0
     } else if (reflowed && anchorEl?.isConnected && anchorEl.getClientRects().length) {
-      const ar = anchorEl.getBoundingClientRect()
+      const ar = visRect(anchorEl)
       scrollY = w.scrollY + ar.top + anchorRatio * ar.height - py
     } else {
-      const rect = surface.getBoundingClientRect()
+      const rect = visRect(surface)
       scrollY = w.scrollY + rect.top + y * zoomRequested - py
     }
     w.scrollTo(Math.max(0, scrollX), Math.max(0, scrollY))
@@ -653,20 +658,14 @@ function htmlReader(b) {
     schedule()
   }
   function zoom(scale, x, y, ended = false) {
-    if (stopped) return
-    if (interactiveMode) {
-      b.zoom = scale
-      postSandbox({ type: 'zoom', scale })
-      schedule()
-      return
-    }
-    if (!w || !d) return
+    if (stopped || !w || !d) return
     if (ended && zoomPreview) {
       zoomRequested = scale
       commitZoom()
       return
     }
     const isGesture = x != null && y != null && !ended
+    if (!isGesture && zoomPreview) commitZoom()
     const r = f.getBoundingClientRect(),
       px = (x ?? r.left + r.width / 2) - r.left,
       py = (y ?? r.top + r.height / 2) - r.top
@@ -679,7 +678,7 @@ function htmlReader(b) {
       return
     }
     if (!isGesture && zoomFrame) return
-    const body = surface.getBoundingClientRect(),
+    const body = visRect(surface),
       z = b.zoom || 1
     let anchorEl = null,
       anchorRatio = 0
@@ -693,7 +692,7 @@ function htmlReader(b) {
     }
     if (!anchorEl) anchorEl = anchor()
     if (anchorEl && anchorEl.getClientRects().length) {
-      const ar = anchorEl.getBoundingClientRect()
+      const ar = visRect(anchorEl)
       anchorRatio = ar.height > 0 ? Math.max(0, Math.min(1, (py - ar.top) / ar.height)) : 0
     }
     focus = {
@@ -713,14 +712,12 @@ function htmlReader(b) {
         focus.y = lastFocus.y
     }
     if (isGesture) {
-      const m = surface.style.transform.match(/translateX\(([-\d.]+)px\)/)
       zoomPreview = {
         z0: z,
         px,
         py,
         rectLeft: body.left,
         rectTop: body.top,
-        baseTx: m ? parseFloat(m[1]) || 0 : 0,
       }
       if (!previewFrame) previewFrame = requestAnimationFrame(paintZoomPreview)
       clearTimeout(settleZoom)
@@ -760,50 +757,45 @@ function htmlReader(b) {
     const width = Math.max(1, Math.min(cap, maxLogical))
     const visualWidth = width * z
     const gap = Math.max(0, (available - visualWidth) / 2)
-    // Set a real scroll extent. WebKit can report the previous transform's
-    // overflow until the next frame, clamping the first zoom to the left.
     const wrap = surface.parentElement
     surface.style.width = width + 'px'
     wrap.style.width =
       (visualWidth <= available + 0.5
         ? available + railW
         : Math.ceil(railW + visualWidth)) + 'px'
-    surface.style.transformOrigin = '0 0'
-    surface.style.transform = `translateX(${gap}px) scale(${z})`
+    surface.style.transformOrigin = ''
+    surface.style.transform = ''
+    surface.style.zoom = Math.abs(z - 1) < 1e-4 ? '' : String(z)
+    surface.style.setProperty(
+      'margin-left',
+      Math.floor((railW + gap) / z) + 'px',
+      'important',
+    )
     course?.fit?.()
     if (!settled && d.documentElement.clientWidth !== cw) alignColumn(true)
   }
-  // Transforms enlarge scroll overflow but never shrink the unscaled box.
-  // Recalculate the trailing margin after images or answers change its height.
   let pageSize
-  function trimPage() {
-    if (stopped || parked || !baseTransform || b.zoom >= 1) return
-    const margin = baseTransform.bottomPx - surface.offsetHeight * (1 - b.zoom)
-    surface.style.marginBottom = margin + 'px'
-  }
+  function trimPage() {}
   function alignFlow(settled = false) {
     if (rail || stopped || parked || !surface || !baseTransform) return
     const scale = b.zoom || 1
     const style = surface.style
-    if (scale === 1) {
+    style.transformOrigin = baseTransform.origin
+    style.transform = baseTransform.transform
+    style.marginBottom = baseTransform.bottom
+    if (Math.abs(scale - 1) < 1e-4) {
+      style.zoom = baseTransform.zoom
       style.width = baseTransform.width
       style.maxWidth = baseTransform.maxWidth
       style.boxSizing = baseTransform.boxSizing
       style.marginLeft = baseTransform.marginLeft
       style.marginRight = baseTransform.marginRight
-      style.transformOrigin = baseTransform.origin
-      style.transform = baseTransform.transform
-      style.marginBottom = baseTransform.bottom
       return
     }
     const cw = d.documentElement.clientWidth
-    const extraBase =
-      baseTransform.transform && baseTransform.transform !== 'none'
-        ? ' ' + baseTransform.transform
-        : ''
     style.boxSizing = 'border-box'
     style.maxWidth = 'none'
-    style.transformOrigin = '0 0'
+    style.zoom = String(scale)
     if (baseTransform.centered) {
       const avail = Math.max(1, cw)
       const minLogical = Math.min(avail, 260)
@@ -814,26 +806,21 @@ function htmlReader(b) {
       const visW = logicalW * scale
       const gap = Math.max(0, (avail - visW) / 2)
       style.width = logicalW + 'px'
-      style.marginLeft = '0px'
-      style.marginRight =
-        scale < 1 ? -Math.ceil(logicalW * (1 - scale)) + 'px' : '0px'
-      style.transform =
-        (gap > 0 ? `translateX(${gap}px) ` : '') + `scale(${scale})` + extraBase
+      style.marginLeft = Math.floor(gap / scale) + 'px'
+      style.marginRight = '0px'
     } else {
       const padH = baseTransform.padLeft + baseTransform.padRight
       const avail = Math.max(1, cw - padH)
       const minLogical = Math.min(avail, 260)
       const logicalW = Math.max(minLogical, Math.floor(avail / scale))
       style.width = logicalW + 'px'
-      style.marginLeft = baseTransform.marginLeft
-      style.marginRight =
-        scale < 1
-          ? baseTransform.padRight - Math.ceil(logicalW * (1 - scale)) + 'px'
-          : baseTransform.marginRight
-      style.transform = `scale(${scale})` + extraBase
+      style.marginLeft = baseTransform.padLeft
+        ? Math.floor(baseTransform.padLeft / scale) + 'px'
+        : '0px'
+      style.marginRight = baseTransform.padRight
+        ? Math.floor(baseTransform.padRight / scale) + 'px'
+        : '0px'
     }
-    if (scale < 1) trimPage()
-    else style.marginBottom = baseTransform.bottom
     if (!settled && d.documentElement.clientWidth !== cw) alignFlow(true)
   }
   let posFrame = 0
@@ -864,23 +851,16 @@ function htmlReader(b) {
   }
   function syncHtmlProgress() {
     posFrame = 0
-    if (stopped || parked) return
-    if (interactiveMode) {
-      updateHtmlProgressUI(
-        sandboxScroll.top,
-        sandboxScroll.height,
-        sandboxScroll.client,
-      )
-      return
-    }
-    if (!w || !d) return
+    if (stopped || parked || !w || !d) return
     const root = d.documentElement
     const viewH = Math.max(120, w.innerHeight || root?.clientHeight || 600)
-    const scrollH = Math.max(
-      viewH,
-      root?.scrollHeight || 0,
-      d.body?.scrollHeight || 0,
-    )
+    const z = b.zoom || 1
+    const bodyScrollH = d.body
+      ? surface === d.body && Math.abs(z - 1) >= 1e-4 && !rectIsZoomed()
+        ? Math.round(d.body.scrollHeight * z)
+        : d.body.scrollHeight
+      : 0
+    const scrollH = Math.max(viewH, root?.scrollHeight || 0, bodyScrollH)
     updateHtmlProgressUI(w.scrollY || 0, scrollH, viewH)
   }
   function queueHtmlProgress() {
@@ -888,12 +868,7 @@ function htmlReader(b) {
     posFrame = w.requestAnimationFrame(syncHtmlProgress)
   }
   function stepHtmlPage(dir) {
-    if (stopped || parked) return
-    if (interactiveMode) {
-      postSandbox({ type: 'pageStep', dir })
-      return
-    }
-    if (!w || !d) return
+    if (stopped || parked || !w || !d) return
     const viewH = Math.max(120, w.innerHeight || d.documentElement?.clientHeight || 600)
     const step = Math.max(120, Math.round(viewH * 0.88))
     w.scrollBy({ top: dir * step, behavior: 'smooth' })
@@ -909,46 +884,8 @@ function htmlReader(b) {
   }
   function applyScale(scale) {
     b.zoom = scale
-    const style = surface.style
-    if (!baseTransform) {
-      const cs = w.getComputedStyle(surface)
-      const maxW = parseFloat(cs.maxWidth)
-      const ml = parseFloat(cs.marginLeft) || 0
-      const mr = parseFloat(cs.marginRight) || 0
-      const cw = d.documentElement.clientWidth
-      const centered =
-        !rail &&
-        Number.isFinite(maxW) &&
-        maxW > 0 &&
-        maxW < cw - 4 &&
-        Math.abs(ml - mr) <= 2 &&
-        ml > 12
-      baseTransform = {
-        transform: style.transform,
-        origin: style.transformOrigin,
-        bottom: style.marginBottom,
-        bottomPx: parseFloat(cs.marginBottom) || 0,
-        width: style.width,
-        maxWidth: style.maxWidth,
-        boxSizing: style.boxSizing,
-        marginLeft: style.marginLeft,
-        marginRight: style.marginRight,
-        origMaxW: Number.isFinite(maxW) && maxW > 0 ? maxW : Infinity,
-        centered,
-        padLeft: centered ? 0 : ml,
-        padRight: centered ? 0 : mr,
-      }
-    }
-    if (scale < 1) {
-      if (!pageSize) {
-        pageSize = new w.ResizeObserver(trimPage)
-        pageSize.observe(surface)
-        d.addEventListener('toggle', trimPage, true)
-      }
-    }
+    captureBaseTransform()
     if (rail) {
-      if (scale < 1) trimPage()
-      else style.marginBottom = baseTransform.bottom
       alignColumn()
       clampTextBoxes()
       alignInk()
@@ -964,8 +901,8 @@ function htmlReader(b) {
     if (!el || el.classList.contains('editing')) return
     if (el.dataset.baseLeft !== undefined) el.style.left = el.dataset.baseLeft
     const z = b.zoom || 1,
-      r = el.getBoundingClientRect()
-    const sr = surface.getBoundingClientRect()
+      r = visRect(el)
+    const sr = visRect(surface)
     const right = Math.max(w.innerWidth, sr.right + w.scrollX)
     const pad = Math.ceil(6 * z)
     const dx = Math.max(
@@ -980,10 +917,6 @@ function htmlReader(b) {
   }
   let fontTag
   function font(initial = false) {
-    if (interactiveMode) {
-      postSandbox({ type: 'font', font: b.font || 100 })
-      return
-    }
     if (!d || !w) return
     const pos = initial ? null : position()
     const factor = (b.font || 100) / 100
@@ -1071,7 +1004,7 @@ function htmlReader(b) {
       (!root || root.matches('main,section,#wrap,[data-study-layout]'))
     ) {
       const main = q('main') || d.body
-      const r = main.getBoundingClientRect()
+      const r = visRect(main)
       const hit = d.elementFromPoint(
         Math.max(r.left + 1, Math.min(r.right - 1, r.left + r.width / 2)),
         y,
@@ -1106,7 +1039,7 @@ function htmlReader(b) {
     const z = b.zoom || 1
     const block = contentBlock(el, x, y)
     const root = rail && !surface.contains(block) ? surface : block
-    const r = root.getBoundingClientRect()
+    const r = visRect(root)
     const local = {
       x: (x - r.left) / z - root.clientLeft,
       y: (y - r.top) / z - root.clientTop,
@@ -1129,7 +1062,7 @@ function htmlReader(b) {
   let resizingBoxID = null
   function boxSizeOf(el) {
     const z = b.zoom || 1
-    const r = el.getBoundingClientRect()
+    const r = visRect(el)
     const w = parseFloat(el.style.width) || r.width / z
     const h = parseFloat(el.style.minHeight) || r.height / z
     return {
@@ -1231,7 +1164,7 @@ function htmlReader(b) {
           const wasEditing = el.classList.contains('editing')
           if (wasEditing) resizingBoxID = n.id
           const z = b.zoom || 1
-          const start = el.getBoundingClientRect()
+          const start = visRect(el)
           const sw = parseFloat(el.style.width) || start.width / z
           const sh = parseFloat(el.style.minHeight) || start.height / z
           const sx = e.pageX,
@@ -1286,7 +1219,7 @@ function htmlReader(b) {
         commitZoom()
         const wasEditing = el.classList.contains('editing')
         if (wasEditing) resizingBoxID = n.id
-        const start = el.getBoundingClientRect(),
+        const start = visRect(el),
           ox = e.clientX - start.left,
           oy = e.clientY - start.top
         const sx = e.pageX,
@@ -1319,7 +1252,7 @@ function htmlReader(b) {
               ev.clientX - ox,
               Math.max(
                 w.innerWidth,
-                surface.getBoundingClientRect().right + w.scrollX,
+                visRect(surface).right + w.scrollX,
               ) -
                 start.width -
                 w.scrollX -
@@ -1333,7 +1266,7 @@ function htmlReader(b) {
           if (wasEditing) {
             const z = b.zoom || 1
             const op = el.offsetParent || d.body
-            const opr = op.getBoundingClientRect()
+            const opr = visRect(op)
             const left = opr.left + op.clientLeft * z,
               top = opr.top + op.clientTop * z
             el.style.pointerEvents = 'none'
@@ -1370,7 +1303,7 @@ function htmlReader(b) {
         : n.frame.y * 100 + '%'
     root.append(el)
     const z = b.zoom || 1,
-      r = el.getBoundingClientRect()
+      r = visRect(el)
     clampTextBox(el)
     if (r.top + w.scrollY < 0)
       el.style.top = `calc(${el.style.top} + ${-(r.top + w.scrollY) / z}px)`
@@ -1386,7 +1319,7 @@ function htmlReader(b) {
         return
       commitZoom()
       cancelSelection(true)
-      const start = el.getBoundingClientRect(),
+      const start = visRect(el),
         ox = e.clientX - start.left,
         oy = e.clientY - start.top
       const sx = e.pageX,
@@ -1418,7 +1351,7 @@ function htmlReader(b) {
             ev.clientX - ox,
             Math.max(
               w.innerWidth,
-              surface.getBoundingClientRect().right + w.scrollX,
+              visRect(surface).right + w.scrollX,
             ) -
               start.width -
               w.scrollX -
@@ -1448,7 +1381,7 @@ function htmlReader(b) {
     })
   }
   function strokePoint(e) {
-    const body = surface.getBoundingClientRect()
+    const body = visRect(surface)
     const z = b.zoom || 1
     return {
       x: (e.clientX - body.left) / z - surface.clientLeft,
@@ -1477,7 +1410,7 @@ function htmlReader(b) {
   const anchoredPaths = new Map()
   function blockOrigin(el) {
     if (!el?.getClientRects().length) return null
-    const r = el.getBoundingClientRect()
+    const r = visRect(el)
     return strokePoint({ clientX: r.left, clientY: r.top })
   }
   function inkOffset(n) {
@@ -1821,32 +1754,7 @@ function htmlReader(b) {
     schedule()
   }
   function exportHTML(appendix, css) {
-    if (interactiveMode || !d) {
-      const safe = DOMPurify.sanitize(lastRawHtml || '', {
-        WHOLE_DOCUMENT: true,
-        FORBID_TAGS: [
-          'meta',
-          'base',
-          'iframe',
-          'frame',
-          'object',
-          'embed',
-          'link',
-          'form',
-          'script',
-        ],
-      })
-      const doc = new DOMParser().parseFromString(safe, 'text/html')
-      doc.body.insertAdjacentHTML('beforeend', appendix || '')
-      doc.head.insertAdjacentHTML(
-        'afterbegin',
-        `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none';img-src data:;font-src data:;style-src 'unsafe-inline';base-uri 'none';form-action 'none'">`,
-      )
-      const st = doc.createElement('style')
-      st.textContent = (css || '') + 'body{overflow:visible!important;height:auto!important}.shelf-notebook{break-before:page}'
-      doc.head.append(st)
-      return '<!doctype html>' + doc.documentElement.outerHTML
-    }
+    if (!d) return ''
     commitZoom()
     const copy = d.documentElement.cloneNode(true)
     copy.classList.remove('shelf-clean', 'shelf-cloze', 'shelf-placing', 'shelf-erasing')
@@ -1930,10 +1838,13 @@ function htmlReader(b) {
         mat ? '#wrap > main' : '[data-study-layout] > main',
       )
       main?.style.removeProperty('width')
+      main?.style.removeProperty('zoom')
+      main?.style.removeProperty('margin-left')
       main?.style.removeProperty('transform')
       main?.style.removeProperty('transform-origin')
       main?.style.removeProperty('margin-bottom')
     } else if (baseTransform) {
+      body.style.zoom = baseTransform.zoom
       body.style.width = baseTransform.width
       body.style.maxWidth = baseTransform.maxWidth
       body.style.boxSizing = baseTransform.boxSizing
@@ -1974,10 +1885,36 @@ function htmlReader(b) {
     head.append(style)
     return '<!doctype html>' + copy.outerHTML
   }
+  function findAiBoxTarget(aiBox) {
+    if (!d || !aiBox) return null
+    if (typeof aiBox.selector === 'string' && aiBox.selector.trim()) {
+      try {
+        const hit = d.querySelector(aiBox.selector.trim())
+        if (hit && hit !== d.documentElement && hit !== d.body) return hit
+      } catch {}
+    }
+    const needle = typeof aiBox.quote === 'string' ? aiBox.quote.trim() : ''
+    if (!needle) return null
+    const low = needle.toLowerCase()
+    const cands = all(
+      'figure,table,pre,blockquote,details,article,section,p,li,h1,h2,h3,h4,div',
+    ).filter(
+      (el) =>
+        !el.closest('.shelf-textbox,.shelf-symbol,.shelf-ink-layer') &&
+        (el.textContent || '').toLowerCase().includes(low),
+    )
+    if (!cands.length) return null
+    cands.sort(
+      (a, b2) => (a.textContent || '').length - (b2.textContent || '').length,
+    )
+    return cands[0]
+  }
   function paint(added) {
     if (stopped || !d) return
+    painting = true
+    try {
     const visible = (added ? [added] : notesFor(b)).filter(
-      (n) => n.style !== 'none' && (!audio || n.page === page()),
+      (n) => (n.style !== 'none' || !!n.aiBox) && (!audio || n.page === page()),
     )
     const ids = new Map(visible.map((n) => [n.id, n]))
     const present = new Set()
@@ -1993,12 +1930,12 @@ function htmlReader(b) {
     if (!added)
       for (const frame of all('.shelf-textbox,.shelf-symbol,.shelf-ink-layer'))
         frame.remove()
-    for (const m of added ? [] : all('mark[data-shelf],.shelf-eq')) {
+    for (const m of added ? [] : all('mark[data-shelf],.shelf-eq,.shelf-ai-box')) {
       const n = ids.get(m.dataset.shelf)
       if (n && m.tagName !== 'MARK') {
         present.add(n.id)
         decorate(m, n)
-        if (m.tagName === 'MARK') m.title = n.text || ''
+        m.title = n.text || ''
         continue
       }
       if (m.tagName === 'MARK') {
@@ -2006,7 +1943,7 @@ function htmlReader(b) {
         m.replaceWith(...m.childNodes)
         par.normalize()
       } else {
-        m.classList.remove('shelf-eq')
+        m.classList.remove('shelf-eq', 'shelf-ai-box')
         delete m.dataset.ink
         delete m.dataset.color
         delete m.dataset.clozeMark
@@ -2016,6 +1953,19 @@ function htmlReader(b) {
     }
     for (const n of visible.reverse()) {
       if (present.has(n.id)) continue
+      if (n.aiBox) {
+        const el = findAiBoxTarget(n.aiBox)
+        if (el) {
+          el.classList.add('shelf-ai-box')
+          decorate(el, n)
+          el.dataset.shelf = n.id
+          el.title = n.text || n.quote || 'AI 框选'
+          unanchored.delete(n.id)
+        } else {
+          unanchored.add(n.id)
+        }
+        continue
+      }
       if (n.frame && !n.stroke) {
         drawText(n)
         continue
@@ -2073,6 +2023,9 @@ function htmlReader(b) {
         if (at >= end) break
       }
     }
+    } finally {
+      painting = false
+    }
   }
   function clear() {
     if (boxDrag) {
@@ -2118,16 +2071,6 @@ function htmlReader(b) {
     schedule()
   }
   async function jump(n) {
-    if (interactiveMode) {
-      if (n.range || n.frame || n.eq || n.inkAnchor) {
-        await switchHtmlMode(false)
-        if (stopped || interactiveMode) return
-        notify('已切至标注模式以定位该条标注')
-      } else {
-        postSandbox({ type: 'scrollTo', top: n.p?.top || 0 })
-        return
-      }
-    }
     rememberPosition()
     if (audio && n.page) {
       const a = apiPage()
@@ -2340,16 +2283,8 @@ function htmlReader(b) {
       }
     }
   }
-  function postSandbox(msg) {
-    if (!interactiveMode || stopped || !f?.contentWindow || !sandboxToken)
-      return
-    try {
-      f.contentWindow.postMessage({ __shelf: sandboxToken, ...msg }, '*')
-    } catch {}
-  }
   function onSandboxMessage(e) {
-    if (stopped || !interactiveMode || !f || e.source !== f.contentWindow)
-      return
+    if (stopped || !hasScript || !f || e.source !== f.contentWindow) return
     const msg = e.data
     if (!msg || typeof msg !== 'object' || msg.__shelf !== sandboxToken) return
     if (msg.type === 'storage' && msg.data && typeof msg.data === 'object') {
@@ -2390,67 +2325,7 @@ function htmlReader(b) {
               .then(() => notify('已复制到剪贴板'))
               .catch(() => {})
         })
-    } else if (msg.type === 'progress') {
-      sandboxScroll = {
-        top: Math.max(0, Number(msg.top) || 0),
-        height: Math.max(0, Number(msg.height) || 0),
-        client: Math.max(120, Number(msg.client) || 600),
-      }
-      b.pos = {
-        top: sandboxScroll.top,
-        left: 0,
-        label: b.title || '互动页面',
-      }
-      updateHtmlProgressUI(
-        sandboxScroll.top,
-        sandboxScroll.height,
-        sandboxScroll.client,
-      )
-    } else if (msg.type === 'findResult') {
-      showHtmlMatch(Number(msg.index) || 0, msg.total)
-    } else if (msg.type === 'shortcut') {
-      if (msg.action === 'find') find()
-      else if (msg.action === 'findStep') findStep(!!msg.shift)
-      else if (msg.action === 'tabStep') stepTab?.(!!msg.prev)
-      else if (msg.action === 'zoom') {
-        if (msg.key === '0') changeZoom(1)
-        else if (msg.key === '+' || msg.key === '=')
-          changeZoom(Math.min(12, Math.round(((b.zoom || 1) + 0.1) * 100) / 100))
-        else if (msg.key === '-')
-          changeZoom(Math.max(0.25, Math.round(((b.zoom || 1) - 0.1) * 100) / 100))
-      }
     }
-  }
-  function syncModeUI() {
-    if (stopped || parked) return
-    $('reader').classList.toggle('interactive', interactiveMode)
-    const btn = $('htmlMode')
-    if (!btn) return
-    if (!simple || !hasScript) {
-      btn.hidden = true
-      btn.onclick = null
-      btn.setAttribute('aria-pressed', 'false')
-      return
-    }
-    btn.hidden = false
-    btn.setAttribute('aria-pressed', String(!interactiveMode))
-    btn.innerHTML = interactiveMode
-      ? `${icon('highlighter')}<span>标注模式</span>`
-      : `${icon('sparkles')}<span>返回互动</span>`
-    btn.title = interactiveMode
-      ? '切至静态标注模式以划词高亮、记批注或遮挡背诵'
-      : '返回完整离线互动模式'
-    btn.onclick = () => switchHtmlMode(!interactiveMode)
-  }
-  async function switchHtmlMode(nextInteractive) {
-    if (stopped || !simple || !hasScript) return
-    if (nextInteractive === interactiveMode) return
-    b.htmlMode = nextInteractive ? 'interactive' : 'static'
-    closeHtmlFind(false)
-    cancelSelection?.(true)
-    setTool?.('select')
-    schedule()
-    await reloadHTML(true)
   }
   async function init(isReload = false) {
     let html = await api('html', { id: b.id })
@@ -2458,46 +2333,11 @@ function htmlReader(b) {
     lastRawHtml = html
     window.removeEventListener('message', onSandboxMessage)
     hasScript = simple ? hasExecutableScript(html) : false
-    interactiveMode = hasScript && b.htmlMode !== 'static'
-    // Always replace the iframe on reload/mode switch so WebKit never carries stale sandbox flags.
+    // Always replace the iframe on reload so WebKit starts with a clean JS/CSS environment.
     if (isReload && f.isConnected) {
       const nf = document.createElement('iframe')
       f.replaceWith(nf)
       f = nf
-    }
-    if (interactiveMode) {
-      sandboxToken =
-        typeof crypto?.randomUUID === 'function'
-          ? crypto.randomUUID()
-          : String(Math.random()).slice(2) + Date.now()
-      f.setAttribute('aria-label', b.title)
-      f.sandbox = 'allow-scripts allow-forms allow-modals'
-      window.addEventListener('message', onSandboxMessage)
-      const load = new Promise((r) => (f.onload = r))
-      f.srcdoc = buildInteractiveHTML(html, sandboxToken, b.sandboxStorage, {
-        theme: typeof currentTheme === 'function' ? currentTheme() : 'light',
-        zoom: b.zoom || 1,
-        font: b.font || 100,
-        scrollTop: b.pos?.top || 0,
-      })
-      if (!isReload) {
-        if (warmTab) $('paper').append(f)
-        else $('paper').replaceChildren(f)
-      }
-      await load
-      if (stopped) return
-      w = null
-      d = null
-      $('outline').hidden = true
-      $('outline').onclick = null
-      $('htmlFind').hidden = true
-      $('htmlFindText').value = ''
-      showHtmlMatch(0, null)
-      wireHtmlFind()
-      wireHtmlPager()
-      syncModeUI()
-      if (!parked) api('watchHTML', { id: b.id }).catch(() => {})
-      return
     }
     if (mat) {
       html = html.replace("a.innerText+' '", "a.textContent+' '")
@@ -2516,9 +2356,18 @@ function htmlReader(b) {
     const extra = mat
       ? `window.StudyPage={get:()=>({mode,chapter:chapter.value,find:find.value}),set:x=>{mode=x.mode;chapter.value=x.chapter;find.value=x.find;filter()}}`
       : `window.StudyPage={state:()=>s,switchTo:id=>{s.mode='all';go(id)},parse:validate,replace:v=>{s=v;render()}}`
+    const initTheme = typeof currentTheme === 'function' ? currentTheme() : 'light'
     // Keep an accessible name without a native tooltip over the page.
     f.setAttribute('aria-label', b.title)
-    if (simple) {
+    if (simple && hasScript) {
+      sandboxToken =
+        typeof crypto?.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : String(Math.random()).slice(2) + Date.now()
+      f.sandbox = 'allow-same-origin allow-scripts allow-forms allow-modals'
+      window.addEventListener('message', onSandboxMessage)
+      html = buildInteractiveHTML(html, sandboxToken, b.sandboxStorage, initTheme)
+    } else if (simple) {
       html = DOMPurify.sanitize(html, {
         WHOLE_DOCUMENT: true,
         FORBID_TAGS: [
@@ -2563,8 +2412,14 @@ function htmlReader(b) {
     if (stopped) return
     w = f.contentWindow
     d = f.contentDocument
-    d.documentElement.dataset.shelfTheme =
-      typeof currentTheme === 'function' ? currentTheme() : 'light'
+    d.documentElement.dataset.shelfTheme = initTheme
+    d.documentElement.style.colorScheme = initTheme === 'dark' ? 'dark' : 'light'
+    try {
+      w.dispatchEvent(new w.CustomEvent('shelf-theme', { detail: initTheme }))
+    } catch {}
+    const selfThemed = all('style').some((s) =>
+      /data-shelf-theme/.test(s.textContent || ''),
+    )
     const style = d.createElement('style')
     style.textContent = `html{scroll-behavior:auto!important}mark[data-shelf],.shelf-eq{background:transparent;color:inherit!important;cursor:text;user-select:text!important;-webkit-user-select:text!important}
     [data-shelf][data-ink="highlight"]{background:color-mix(in srgb,var(--ink) 54%,transparent)!important;border-radius:3px;box-decoration-break:clone;-webkit-box-decoration-break:clone}
@@ -2588,7 +2443,14 @@ function htmlReader(b) {
     d.head.append(style)
     style.textContent += `::highlight(shelf-find){background-color:rgba(250,216,89,0.40);color:inherit}::highlight(shelf-find-active){background-color:rgba(245,158,11,0.56);color:#111}html.shelf-clean [data-shelf][data-ink]{background:transparent!important;text-decoration:none!important;-webkit-text-stroke:0!important;font-weight:inherit!important}html.shelf-clean :is(.shelf-symbol,.shelf-textbox,.shelf-ink-layer){visibility:hidden!important;pointer-events:none!important}`
     style.textContent += `html.shelf-cloze :is([data-cloze-mark],[data-cloze]):not(.shelf-revealed){background:#263547!important;color:transparent!important;border-radius:3.5px;cursor:pointer!important;user-select:none!important;-webkit-user-select:none!important}html.shelf-cloze :is([data-cloze-mark],[data-cloze]):not(.shelf-revealed) *{opacity:0!important}html.shelf-cloze :is([data-cloze-mark],[data-cloze]).shelf-revealed{outline:1px dashed #0071e388;cursor:pointer!important}`
-    style.textContent += `html[data-shelf-theme="sepia"],html[data-shelf-theme="sepia"] body{background:#f7f1e3!important;color:#2b241a!important}html[data-shelf-theme="sepia"] :is(#wrap>#side,[data-study-sidebar]){background:#f1e9d8!important;border-right-color:#e2d8c3!important}html[data-shelf-theme="dark"],html[data-shelf-theme="dark"] body{background:#141416!important;color:#f5f5f7!important}html[data-shelf-theme="dark"] :is(#wrap>#side,nav,aside){background:#1c1c1e!important;color:#f5f5f7!important;border-color:#2c2c2e!important}html[data-shelf-theme="dark"] :is(input,select,button:not([data-shelf])){background-color:#252528;color:#f5f5f7;border-color:#3a3a3c}html[data-shelf-theme="dark"] [data-shelf][data-ink="highlight"]{background:color-mix(in srgb,var(--ink) 36%,transparent)!important;color:#f5f5f7!important}html[data-shelf-theme="dark"].shelf-cloze :is([data-cloze-mark],[data-cloze]):not(.shelf-revealed){background:#2d425c!important;color:transparent!important}`
+    if (!selfThemed) {
+      if (hasScript) {
+        style.textContent += `html[data-shelf-theme="sepia"],html[data-shelf-theme="sepia"] body{background:#f7f1e3!important}html[data-shelf-theme="sepia"] :is(#wrap>#side,[data-study-sidebar]){background:#f1e9d8!important;border-right-color:#e2d8c3!important}html[data-shelf-theme="dark"] [data-shelf][data-ink="highlight"]{background:color-mix(in srgb,var(--ink) 36%,transparent)!important}html[data-shelf-theme="dark"].shelf-cloze :is([data-cloze-mark],[data-cloze]):not(.shelf-revealed){background:#2d425c!important;color:transparent!important}`
+      } else {
+        style.textContent += `html[data-shelf-theme="sepia"],html[data-shelf-theme="sepia"] body{background:#f7f1e3!important;color:#2b241a!important}html[data-shelf-theme="sepia"] :is(#wrap>#side,[data-study-sidebar]){background:#f1e9d8!important;border-right-color:#e2d8c3!important}html[data-shelf-theme="dark"],html[data-shelf-theme="dark"] body{background:#141416!important;color:#f5f5f7!important}html[data-shelf-theme="dark"] :is(#wrap>#side,nav,aside){background:#1c1c1e!important;color:#f5f5f7!important;border-color:#2c2c2e!important}html[data-shelf-theme="dark"] :is(input,select,button:not([data-shelf])){background-color:#252528;color:#f5f5f7;border-color:#3a3a3c}html[data-shelf-theme="dark"] [data-shelf][data-ink="highlight"]{background:color-mix(in srgb,var(--ink) 36%,transparent)!important;color:#f5f5f7!important}html[data-shelf-theme="dark"].shelf-cloze :is([data-cloze-mark],[data-cloze]):not(.shelf-revealed){background:#2d425c!important;color:transparent!important}`
+      }
+    }
+    style.textContent += `[data-shelf].shelf-ai-box{outline:2px dashed color-mix(in srgb,var(--ink,#d97706),black 14%)!important;outline-offset:3px;border-radius:6px;background:color-mix(in srgb,var(--ink,#ffd644) 11%,transparent)!important;color:inherit!important;cursor:pointer}[data-shelf].shelf-ai-box[data-ink="box"]{background:transparent!important}html[data-shelf-theme="dark"] [data-shelf].shelf-ai-box{background:color-mix(in srgb,var(--ink,#ffd644) 14%,transparent)!important;color:inherit!important}html[data-shelf-theme="dark"] [data-shelf].shelf-ai-box[data-ink="box"]{background:transparent!important}html.shelf-clean [data-shelf].shelf-ai-box{outline:none!important;background:transparent!important}`
     style.textContent += `.shelf-placing body,.shelf-placing main *{cursor:crosshair!important}[data-erased="1"]{background:transparent!important;text-decoration:none!important;-webkit-text-stroke:0!important;font-weight:inherit!important}.shelf-textbox{position:absolute;z-index:20;width:96px;min-width:56px;max-width:min(520px,95vw);min-height:28px;margin:0;touch-action:none;user-select:none;-webkit-user-select:none;box-sizing:border-box;background:rgba(255,250,224,0.56);backdrop-filter:blur(1.5px);border:1px solid rgba(186,158,72,0.52);border-radius:4px;padding:6px 8px 6px 8px;color:#1f1b10;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left;font:14px/1.45 -apple-system,sans-serif;box-shadow:0 1px 2px rgba(68,48,10,0.06);cursor:grab;overflow:visible}.shelf-textbox-body{min-height:1.35em;outline:none;white-space:pre-wrap;overflow-wrap:anywhere}.shelf-textbox-body:empty::before{content:'输入文字…';color:#8c8162;pointer-events:none}.shelf-textbox.editing{cursor:text;user-select:text;-webkit-user-select:text;background:rgba(255,252,236,0.84);border:1px dashed #0071e3;box-shadow:0 0 0 2px rgba(0,113,227,0.18);z-index:1001;padding-top:10px}.shelf-textbox.editing .shelf-textbox-body{cursor:text;user-select:text;-webkit-user-select:text}.shelf-move{position:absolute;top:-5px;left:10px;right:10px;height:12px;cursor:move;opacity:0;transition:opacity .12s;display:flex;align-items:center;justify-content:center}.shelf-move::after{content:'';width:22px;height:3px;border-radius:2px;background:#0071e399}.shelf-textbox.editing .shelf-move,.shelf-textbox:hover .shelf-move{opacity:1}.shelf-resize-e,.shelf-resize-s,.shelf-resize-se{position:absolute;box-sizing:border-box;background:#fff;border:1.5px solid #0071e3;border-radius:2px;opacity:0;transition:opacity .12s;z-index:3}.shelf-resize-e{right:-4px;top:50%;width:7px;height:14px;transform:translateY(-50%);cursor:ew-resize}.shelf-resize-s{bottom:-4px;left:50%;width:14px;height:7px;transform:translateX(-50%);cursor:ns-resize}.shelf-resize-se{right:-4px;bottom:-4px;width:9px;height:9px;border-radius:50%;cursor:nwse-resize}.shelf-textbox:hover :is(.shelf-resize-e,.shelf-resize-s,.shelf-resize-se),.shelf-textbox.editing :is(.shelf-resize-e,.shelf-resize-s,.shelf-resize-se){opacity:1}.shelf-textbox.moving{cursor:grabbing;z-index:1002;opacity:.92;box-shadow:0 4px 14px #301c0440}.shelf-textbox:hover:not(.editing){outline:1px solid rgba(0,113,227,0.55)}.shelf-symbol{position:absolute;z-index:20;font:700 16px/1 -apple-system,sans-serif;color:var(--ink);text-shadow:0 1px 1px #fff;cursor:grab;user-select:none;-webkit-user-select:none;transform:translate(-50%,-50%)}.shelf-symbol.moving{cursor:grabbing;z-index:1002}.shelf-symbol:hover,.shelf-symbol.selected{outline:1.5px dashed #0071e3;outline-offset:2px;border-radius:3px}`
     const cursor = 'data:image/svg+xml,' + encodeURIComponent(icons.eraser)
     style.textContent += `html.shelf-erasing,html.shelf-erasing body,html.shelf-erasing body * {
@@ -2831,20 +2693,32 @@ function htmlReader(b) {
           return
         }
         if ((simple || mat) && el.closest('a')) {
-          e.preventDefault()
-          const path = el.closest('a').getAttribute('href')
-          if (course && e.isTrusted && path?.startsWith('https://')) {
-            openCourseLink(path)
-            return
-          }
-          if (path?.startsWith('#')) {
-            const destination = d.getElementById(path.slice(1))
-            if (destination) {
-              rememberPosition()
-              destination.scrollIntoView({ block: 'start' })
+          const anchorEl = el.closest('a')
+          const path = anchorEl.getAttribute('href')
+          if (anchorEl.hasAttribute('download') || !path || path === '#' || /^javascript:/i.test(path.trim())) {
+            // Let interactive pages handle download/button-like anchors natively.
+          } else {
+            e.preventDefault()
+            if (course && e.isTrusted && path?.startsWith('https://')) {
+              openCourseLink(path)
+              return
+            }
+            if (path?.startsWith('#')) {
+              const destination = d.getElementById(path.slice(1))
+              if (destination) {
+                rememberPosition()
+                destination.scrollIntoView({ block: 'start' })
+              }
             }
           }
         }
+        if (
+          hasScript &&
+          tool === 'select' &&
+          !mark &&
+          el.closest('input,textarea,select,option,button,label')
+        )
+          return
         if (!w.getSelection().isCollapsed) {
           if (el.closest('.opt,a')) {
             e.preventDefault()
@@ -2951,17 +2825,55 @@ function htmlReader(b) {
                 group.textContent.trim() ||
                 '公式',
             },
-            group.getBoundingClientRect(),
+            visRect(group),
           )
         }
       },
       true,
     )
-    syncModeUI()
+    if (simple && hasScript && d.body) {
+      const isShelfNode = (node) =>
+        node?.nodeType === 1 &&
+        node.matches?.(
+          'mark[data-shelf],.shelf-textbox,.shelf-symbol,.shelf-ink-layer',
+        )
+      observer = new w.MutationObserver((records) => {
+        if (painting || stopped || parked) return
+        const meaningful = records.some((rec) => {
+          if (isShelfNode(rec.target)) return false
+          const added = [...rec.addedNodes],
+            removed = [...rec.removedNodes]
+          if (!added.length && !removed.length) return rec.type === 'characterData'
+          return added.some((n) => !isShelfNode(n)) || removed.some((n) => !isShelfNode(n))
+        })
+        if (!meaningful) return
+        clearTimeout(redraw)
+        redraw = setTimeout(() => {
+          if (stopped || parked || painting || selected || inkDrawing || boxDrag)
+            return
+          const liveNotes = notesFor(b).filter(
+            (n) => (n.style !== 'none' || !!n.aiBox) && (!audio || n.page === page()),
+          )
+          const needsPaint =
+            liveNotes.length > 0 &&
+            (unanchored.size > 0 ||
+              liveNotes.some(
+                (n) => !q('[data-shelf="' + CSS.escape(n.id) + '"]'),
+              ))
+          if (needsPaint) paint()
+          queueHtmlProgress()
+        }, 90)
+      })
+      observer.observe(d.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      })
+    }
     if (!audio && !stopped && !parked)
       api('watchHTML', { id: b.id }).catch(() => {})
   }
-  async function reloadHTML(modeSwitch = false) {
+  async function reloadHTML() {
     if (reloading || stopped || audio) return
     reloading = true
     try {
@@ -2969,12 +2881,6 @@ function htmlReader(b) {
       const wasClean = !!d?.documentElement?.classList.contains('shelf-clean')
       const curTool = tool
       if (d) b.pos = position()
-      else if (interactiveMode)
-        b.pos = {
-          top: sandboxScroll.top || 0,
-          left: 0,
-          label: b.title || '互动页面',
-        }
       clearHtmlHighlights()
       if (posFrame && w) {
         w.cancelAnimationFrame(posFrame)
@@ -3015,9 +2921,10 @@ function htmlReader(b) {
       course = null
       studyRail = false
       rail = mat
+      baseTransform = null
       await init(true)
       if (stopped) return
-      if (!interactiveMode && d) {
+      if (d) {
         if (wasCloze) d.documentElement.classList.add('shelf-cloze')
         if (wasClean) d.documentElement.classList.add('shelf-clean')
         d.documentElement.classList.toggle('shelf-erasing', curTool === 'erase')
@@ -3030,20 +2937,12 @@ function htmlReader(b) {
         )
       }
       if (!$('notes').hidden) panel(true)
-      if (modeSwitch) {
-        notify(
-          interactiveMode
-            ? '已切换至离线互动模式（进度与导出已自动适配）'
-            : '已切换至标注模式（可划词高亮、记笔记与遮挡背诵）',
-        )
-      } else {
-        const lost = unanchored.size
-        notify(
-          lost
-            ? `原文件已更新并自动刷新（${lost} 条标注原文有改动，可在侧栏点「重绑」）`
-            : '检测到原文件已更新，已自动刷新',
-        )
-      }
+      const lost = unanchored.size
+      notify(
+        lost
+          ? `原文件已更新并自动刷新（${lost} 条标注原文有改动，可在侧栏点「重绑」）`
+          : '检测到原文件已更新，已自动刷新',
+      )
     } finally {
       reloading = false
     }
@@ -3161,7 +3060,7 @@ function htmlReader(b) {
       alignInk()
       schedule()
     }
-    const rect = range.getBoundingClientRect()
+    const rect = visRect(range)
     if (rect.height || rect.width) {
       const pad = Math.max(92, (w.innerHeight - rect.height) * 0.44)
       w.scrollTo({
@@ -3177,11 +3076,6 @@ function htmlReader(b) {
     findQuery = ''
     findRanges = []
     findIndex = -1
-    if (interactiveMode) {
-      postSandbox({ type: 'findClear' })
-      showHtmlMatch(0, null)
-      return
-    }
     w?.CSS?.highlights?.delete('shelf-find')
     w?.CSS?.highlights?.delete('shelf-find-active')
     showHtmlMatch(0, null)
@@ -3199,11 +3093,6 @@ function htmlReader(b) {
       clearHtmlHighlights()
       return
     }
-    if (interactiveMode) {
-      findQuery = query
-      postSandbox({ type: 'find', query, reverse, step })
-      return
-    }
     if (!d) return
     const stale =
       findRanges.length > 0 && !findRanges[0].startContainer?.isConnected
@@ -3219,7 +3108,7 @@ function htmlReader(b) {
       if (reverse) findIndex = findRanges.length - 1
       else {
         const firstInView = findRanges.findIndex(
-          (r) => r.getBoundingClientRect().bottom >= 56,
+          (r) => visRect(r).bottom >= 56,
         )
         findIndex = firstInView >= 0 ? firstInView : 0
       }
@@ -3314,11 +3203,15 @@ function htmlReader(b) {
     },
     exportHTML,
     setTheme(t) {
-      if (interactiveMode) {
-        postSandbox({ type: 'theme', theme: t || 'light' })
-        return
+      if (d?.documentElement) {
+        d.documentElement.dataset.shelfTheme = t || 'light'
+        d.documentElement.style.colorScheme = t === 'dark' ? 'dark' : 'light'
+        try {
+          w?.dispatchEvent(
+            new w.CustomEvent('shelf-theme', { detail: t || 'light' }),
+          )
+        } catch {}
       }
-      if (d?.documentElement) d.documentElement.dataset.shelfTheme = t || 'light'
     },
     cloze(on, c) {
       if (!d?.documentElement) return
@@ -3361,8 +3254,8 @@ function htmlReader(b) {
       if (!d || !w) return null
       const root = lookup(n.range?.root || n.eq) || anchor() || d.body
       const r = w.getSelection()?.rangeCount
-        ? w.getSelection().getRangeAt(0).getBoundingClientRect()
-        : root.getBoundingClientRect()
+        ? visRect(w.getSelection().getRangeAt(0))
+        : visRect(root)
       const sel = w.getSelection()?.rangeCount
         ? w.getSelection().getRangeAt(0).endContainer
         : null
@@ -3398,7 +3291,23 @@ function htmlReader(b) {
       )
     },
     cropBox(sel) {
-      if (!stopped && sel?.htmlBox) return api('cropWebShot', sel.htmlBox)
+      if (stopped) return
+      if (sel?.htmlBox) return api('cropWebShot', sel.htmlBox)
+      if (sel?.aiBox && d && f) {
+        const el =
+          q('[data-shelf="' + CSS.escape(sel.id || '') + '"]') ||
+          findAiBoxTarget(sel.aiBox)
+        if (!el) return
+        el.scrollIntoView({ block: 'center' })
+        const r = visRect(el)
+        const fr = f.getBoundingClientRect()
+        const x = Math.max(0, fr.left + Math.max(0, r.left - 4))
+        const y = Math.max(0, fr.top + Math.max(0, r.top - 4))
+        const w2 = Math.min(fr.width, r.width + 8)
+        const h2 = Math.min(fr.height, r.height + 8)
+        if (w2 >= 8 && h2 >= 8)
+          return api('cropWebShot', { x, y, w: w2, h: h2 })
+      }
     },
     zoom,
     font,
@@ -3421,7 +3330,7 @@ function htmlReader(b) {
         lookup(n.range?.root || n.frame?.root || n.eq) ||
         d.getElementById(n.p?.key)
       if (!el || !el.getClientRects().length) return null
-      const r = el.getBoundingClientRect()
+      const r = visRect(el)
       return [
         (r.top + w.scrollY) / (b.zoom || 1) +
           (n.frame?.local?.y ??
@@ -3432,6 +3341,7 @@ function htmlReader(b) {
     jump,
     goBack,
     park() {
+      commitZoom()
       closeHtmlFind(false)
       if (!audio) api('watchHTML', { id: '' }).catch(() => {})
       if (posFrame && w) {
@@ -3440,23 +3350,13 @@ function htmlReader(b) {
       }
       parked = true
       f.hidden = true
-      $('reader').classList.remove('interactive')
-      if ($('htmlMode')) {
-        $('htmlMode').hidden = true
-        $('htmlMode').onclick = null
-      }
     },
     resume() {
       parked = false
       f.hidden = false
       if (!audio) api('watchHTML', { id: b.id }).catch(() => {})
       wireHtmlFind()
-      syncModeUI()
-      if (interactiveMode) {
-        wireHtmlPager()
-        return
-      }
-      if (mat) alignColumn()
+      if (rail) alignColumn()
       else alignFlow()
       trimPage()
       alignInk()
@@ -3473,7 +3373,6 @@ function htmlReader(b) {
     point,
     unanchored,
     resize() {
-      if (interactiveMode) return
       if (!d) return
       const p = position()
       w.requestAnimationFrame(() => {
@@ -3483,11 +3382,6 @@ function htmlReader(b) {
     },
     stop() {
       window.removeEventListener('message', onSandboxMessage)
-      $('reader').classList.remove('interactive')
-      if ($('htmlMode')) {
-        $('htmlMode').hidden = true
-        $('htmlMode').onclick = null
-      }
       if (!audio) api('watchHTML', { id: '' }).catch(() => {})
       if (boxDrag) {
         boxDrag.el.remove()

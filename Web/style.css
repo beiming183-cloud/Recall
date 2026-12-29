@@ -619,9 +619,9 @@ h2 {
 .listHeader,
 .compact .listRow {
   display: grid;
-  grid-template-columns: var(--list-cols, minmax(220px, 2.8fr) minmax(96px, 1.1fr) 92px 112px 112px 32px);
+  grid-template-columns: var(--list-cols, minmax(160px, 2.4fr) 72px minmax(78px, 0.9fr) 84px 74px 94px 94px 28px);
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   padding: 0 10px;
 }
 .listHeader {
@@ -656,6 +656,22 @@ h2 {
 .colConfigBtn svg {
   width: 14px;
   height: 14px;
+}
+.shelfColCfg {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.shelfColCfg .colConfigBtn {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.shelfColCfg .colMenu {
+  top: 38px;
+  right: 0;
 }
 .colMenu {
   position: absolute;
@@ -819,7 +835,28 @@ h2 {
 .compact .open:hover .cover {
   transform: none;
 }
+.compact .colProgBar {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.listProgTrack {
+  display: block;
+  width: 100%;
+  height: 5px;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--ink) 11%, transparent);
+  overflow: hidden;
+}
+.listProgTrack i {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
 .compact .colProg,
+.compact .colDuration,
 .compact .colCourse,
 .compact .colNotes,
 .compact .colKind,
@@ -833,6 +870,7 @@ h2 {
   font-variant-numeric: tabular-nums;
 }
 .compact .colProg:not(.muted),
+.compact .colDuration:not(.muted),
 .compact .colNotes:not(.muted) {
   color: var(--ink);
   opacity: 0.78;
@@ -883,30 +921,6 @@ h2 {
 }
 #reader header button:hover {
   color: var(--accent);
-}
-#htmlMode {
-  border: 1px solid var(--line);
-  background: transparent;
-  color: var(--ink);
-  font-weight: 500;
-  padding: 5px 10px;
-  border-radius: 999px;
-}
-#htmlMode:hover {
-  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
-  color: var(--accent);
-}
-#htmlMode[aria-pressed='true'] {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  color: var(--accent);
-}
-#htmlMode[aria-pressed='true']:hover {
-  background: color-mix(in srgb, var(--accent) 18%, transparent);
-}
-#reader.interactive
-  :is(#conceal, #cloze, #clozeActions, #tools, #toolBarSub, #collapse) {
-  display: none !important;
 }
 #desk {
   height: calc(100vh - 54px);
