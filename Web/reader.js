@@ -396,6 +396,7 @@ function htmlReader(b) {
     if (stopped || !d) return
     captureStorage()
     b.pos = position()
+    if (simple) b.pos.ratio = htmlProgress().ratio
     if (audio) {
       b.quiz = apiPage().state()
       b.pos.words = q('#words').open
@@ -826,34 +827,7 @@ function htmlReader(b) {
     if (!settled && d.documentElement.clientWidth !== cw) alignFlow(true)
   }
   let posFrame = 0
-  function updateHtmlProgressUI(scrollY, scrollH, viewH) {
-    const vh = Math.max(120, viewH || 600)
-    const sh = Math.max(vh, scrollH || 0)
-    const maxScroll = Math.max(0, sh - vh)
-    const y = Math.max(0, Math.min(maxScroll, scrollY || 0))
-    const total = Math.max(1, Math.ceil(sh / vh))
-    const cur =
-      maxScroll <= 2
-        ? 1
-        : y >= maxScroll - 2
-          ? total
-          : Math.min(total, Math.floor((y + vh * 0.35) / vh) + 1)
-    const pct =
-      maxScroll <= 2
-        ? 100
-        : Math.min(100, Math.max(0, Math.round((y / maxScroll) * 100)))
-    const pageEl = $('htmlPage'),
-      pctEl = $('htmlPct'),
-      prevBtn = $('htmlPrev'),
-      nextBtn = $('htmlNext')
-    if (pageEl) pageEl.textContent = `第 ${cur} / ${total} 页`
-    if (pctEl) pctEl.textContent = `${pct}%`
-    if (prevBtn) prevBtn.disabled = y <= 2
-    if (nextBtn) nextBtn.disabled = maxScroll <= 2 || y >= maxScroll - 2
-  }
-  function syncHtmlProgress() {
-    posFrame = 0
-    if (stopped || parked || !w || !d) return
+  function htmlProgress() {
     const root = d.documentElement
     const viewH = Math.max(120, w.innerHeight || root?.clientHeight || 600)
     const z = b.zoom || 1
@@ -863,7 +837,30 @@ function htmlReader(b) {
         : d.body.scrollHeight
       : 0
     const scrollH = Math.max(viewH, root?.scrollHeight || 0, bodyScrollH)
-    updateHtmlProgressUI(w.scrollY || 0, scrollH, viewH)
+    const maxScroll = scrollH - viewH
+    const y = Math.max(0, Math.min(maxScroll, w.scrollY || 0))
+    return { viewH, scrollH, maxScroll, y, ratio: maxScroll <= 2 ? 1 : y / maxScroll }
+  }
+  function syncHtmlProgress() {
+    posFrame = 0
+    if (stopped || parked || !w || !d) return
+    const { viewH: vh, scrollH: sh, maxScroll, y, ratio } = htmlProgress()
+    const total = Math.max(1, Math.ceil(sh / vh))
+    const cur =
+      maxScroll <= 2
+        ? 1
+        : y >= maxScroll - 2
+          ? total
+          : Math.min(total, Math.floor((y + vh * 0.35) / vh) + 1)
+    const pct = Math.round(ratio * 100)
+    const pageEl = $('htmlPage'),
+      pctEl = $('htmlPct'),
+      prevBtn = $('htmlPrev'),
+      nextBtn = $('htmlNext')
+    if (pageEl) pageEl.textContent = `第 ${cur} / ${total} 页`
+    if (pctEl) pctEl.textContent = `${pct}%`
+    if (prevBtn) prevBtn.disabled = y <= 2
+    if (nextBtn) nextBtn.disabled = maxScroll <= 2 || y >= maxScroll - 2
   }
   function queueHtmlProgress() {
     if (stopped || parked || !w || posFrame) return

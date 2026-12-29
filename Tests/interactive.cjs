@@ -138,6 +138,8 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
               if (m.cmd === 'watchHTML' || m.cmd === 'keys') return true
               if (m.cmd === 'pollInbox') return window.drainMockInbox()
               if (m.cmd === 'importPaths') {
+                if (m.text !== '`/Users/demo/deep/dir/纯静态页.html`')
+                  throw Error('unexpected import path: ' + m.text)
                 return [{ kind: 'html', id: 'plain', title: '纯静态页', course: '英语' }]
               }
               if (m.cmd === 'export') {
@@ -169,11 +171,22 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     assert(await p.locator('#dropOverlay').isVisible(), 'dropOverlay visible on drag')
     await p.evaluate(() => window.nativeAction('dragOverlay', { active: false }))
     assert(await p.locator('#dropOverlay').isHidden(), 'dropOverlay hidden after drag')
+    await p.evaluate(() => window.nativeAction('message', { text: '不支持的文件格式' }))
+    assert.equal(await p.locator('#message').textContent(), '不支持的文件格式')
+    assert(await p.locator('#message').isVisible())
+    await p.evaluate(() => window.nativeAction('htmlFind', { open: true }))
+    assert.equal(await p.evaluate(() => document.activeElement.id), 'search')
     await p.click('#addPath')
-    await p.fill('#pathInput', '`/Users/demo/deep/dir/英语默写练习.html`')
+    await p.evaluate(() => window.nativeAction('htmlFind', { open: true }))
+    assert.equal(await p.evaluate(() => document.activeElement.id), 'pathInput')
+    await p.fill('#pathInput', '`/Users/demo/deep/dir/纯静态页.html`')
     await p.click('#ok')
     await p.waitForFunction(() => ctx?.ready)
+    assert.equal(await p.evaluate(() => book.id), 'plain')
     await p.click('#back')
+
+    assert.equal(await p.evaluate(() => bookProgress(docFor('plain')).pct), 100,
+      'one-page document matches reader progress')
 
     // 1. No split #htmlMode button exists anywhere
     assert.equal(await p.locator('#htmlMode').count(), 0, '#htmlMode toggle removed')
@@ -416,6 +429,20 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     // 10. exportHTML strips scripts safely while preserving marks
     const exportedHtml = await p.evaluate(() => ctx.exportHTML('<section>笔记</section>', ''))
     assert(exportedHtml.includes('英语默写自测') && !exportedHtml.includes('<script'), 'exportHTML sanitizes safely')
+
+    // Progress on the shelf and in the reader should use the same scroll extent.
+    for (const ratio of [0, 0.5, 1]) {
+      await frame.locator('body').evaluate((el, fraction) => {
+        const doc = el.ownerDocument
+        doc.defaultView.scrollTo(0, fraction * (doc.documentElement.scrollHeight - doc.defaultView.innerHeight))
+      }, ratio)
+      await p.waitForFunction(pct => document.getElementById('htmlPct').textContent === pct, ratio * 100 + '%')
+      await p.click('#back')
+      assert.equal(await p.evaluate(() => bookProgress(docFor('quiz')).pct), ratio * 100)
+      await p.click('[data-open="quiz"]')
+      await p.waitForFunction(() => ctx?.ready)
+      assert.equal(await p.locator('#htmlPct').textContent(), ratio * 100 + '%', 'position restored')
+    }
 
     assert.deepEqual(errors, [], 'no page errors: ' + errors.join('; '))
     console.log('Unified interactive+annotation & AI inbox passed all checks')

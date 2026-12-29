@@ -78,7 +78,7 @@ function bookProgress(b) {
   }
   if (b.time) {
     const pct = Number.isFinite(b.pos?.ratio)
-      ? Math.max(3, Math.min(100, Math.round(b.pos.ratio * 100)))
+      ? Math.max(0, Math.min(100, Math.round(b.pos.ratio * 100)))
       : b.readMs
         ? Math.min(92, Math.max(6, Math.round(b.readMs / 45000)))
         : 5

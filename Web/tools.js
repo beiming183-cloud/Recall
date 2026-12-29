@@ -1238,6 +1238,15 @@ window.nativeAction = (kind, data) => {
     clockActive(data.active)
     return
   }
+  if (kind === 'message') {
+    if (typeof data?.text === 'string' && data.text) notify(data.text)
+    return
+  }
+  if (kind === 'htmlFind' && data.open && !book && db && !$('modal').open) {
+    $('search').focus()
+    $('search').select()
+    return
+  }
   if (kind === 'dragOverlay') {
     const el = $('dropOverlay')
     if (el) el.hidden = !data.active
