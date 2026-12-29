@@ -199,11 +199,12 @@ function buildInteractiveHTML(raw, token, initialStorage, initTheme) {
     'function makeStorage(seed,persist){' +
     'const map=Object.create(null);' +
     'if(seed)for(const k of Object.keys(seed))map[k]=String(seed[k]);' +
-    'let timer=0;' +
-    'const dump=()=>{const o={};for(const k of Object.keys(map))o[k]=map[k];return o};' +
-    'const flush=()=>{timer=0;if(persist)send({type:"storage",data:dump()})};' +
-    'const sync=()=>{if(!persist)return;clearTimeout(timer);timer=setTimeout(flush,100)};' +
-    'if(persist)window.addEventListener("pagehide",()=>{if(timer){clearTimeout(timer);flush()}});' +
+    // Messages only signal a change. A synchronous snapshot also works when
+    // the frame is about to be removed before its timer or message runs.
+    'let timer=0,dirty=false;' +
+    'const sync=()=>{if(!persist)return;dirty=true;clearTimeout(timer);timer=setTimeout(()=>send({type:"storage"}),100)};' +
+    'if(persist)window.addEventListener("shelf-storage-snapshot",e=>{' +
+    'if(!dirty||!e.detail)return;e.detail.data=Object.assign(Object.create(null),map);dirty=false;clearTimeout(timer)});' +
     'const api={' +
     'get length(){return Object.keys(map).length},' +
     'key(i){const ks=Object.keys(map);return i>=0&&i<ks.length?ks[i]:null},' +
@@ -393,6 +394,7 @@ function htmlReader(b) {
   }
   function capture() {
     if (stopped || !d) return
+    captureStorage()
     b.pos = position()
     if (audio) {
       b.quiz = apiPage().state()
@@ -2283,22 +2285,29 @@ function htmlReader(b) {
       }
     }
   }
+  function captureStorage() {
+    if (!hasScript || !w || stopped) return false
+    const detail = Object.create(null)
+    w.dispatchEvent(new w.CustomEvent('shelf-storage-snapshot', { detail }))
+    if (!detail.data || typeof detail.data !== 'object') return false
+    const next = Object.create(null)
+    let bytes = 2
+    for (const [k, v] of Object.entries(detail.data)) {
+      if (typeof v !== 'string') continue
+      const add = k.length * 2 + v.length * 2 + 8
+      if (bytes + add > 524288) break
+      next[k] = v
+      bytes += add
+    }
+    b.sandboxStorage = next
+    return true
+  }
   function onSandboxMessage(e) {
     if (stopped || !hasScript || !f || e.source !== f.contentWindow) return
     const msg = e.data
     if (!msg || typeof msg !== 'object' || msg.__shelf !== sandboxToken) return
-    if (msg.type === 'storage' && msg.data && typeof msg.data === 'object') {
-      const next = {}
-      let bytes = 2
-      for (const [k, v] of Object.entries(msg.data)) {
-        if (typeof k !== 'string' || typeof v !== 'string') continue
-        const add = k.length * 2 + v.length * 2 + 8
-        if (bytes + add > 524288) break
-        next[k] = v
-        bytes += add
-      }
-      b.sandboxStorage = next
-      schedule()
+    if (msg.type === 'storage') {
+      if (captureStorage()) schedule()
     } else if (
       msg.type === 'download' &&
       typeof msg.base64 === 'string' &&
@@ -2330,6 +2339,7 @@ function htmlReader(b) {
   async function init(isReload = false) {
     let html = await api('html', { id: b.id })
     if (stopped) return
+    if (isReload) captureStorage()
     lastRawHtml = html
     window.removeEventListener('message', onSandboxMessage)
     hasScript = simple ? hasExecutableScript(html) : false
@@ -2712,13 +2722,17 @@ function htmlReader(b) {
             }
           }
         }
-        if (
-          hasScript &&
-          tool === 'select' &&
-          !mark &&
-          el.closest('input,textarea,select,option,button,label')
-        )
+        // An enclosing AI box annotates a region, not every control inside it.
+        // Keep actual cloze masks and the eraser in charge of their own clicks.
+        const reciting = d.documentElement.classList.contains('shelf-cloze')
+        const clozeEl = el.closest('[data-cloze]')
+        const passBox = tool === 'select' && mark?.classList.contains('shelf-ai-box') &&
+          !(reciting && mark.dataset.clozeMark)
+        if (passBox && !(reciting && clozeEl) &&
+            el.closest('input,textarea,select,option,button,label,a,summary,[role="button"],[contenteditable]'))
           return
+        if (hasScript && tool === 'select' && !mark &&
+            el.closest('input,textarea,select,option,button,label')) return
         if (!w.getSelection().isCollapsed) {
           if (el.closest('.opt,a')) {
             e.preventDefault()
@@ -2726,7 +2740,7 @@ function htmlReader(b) {
           }
           return
         }
-        if (mark && !cleanPage) {
+        if (mark && !cleanPage && !(passBox && reciting && clozeEl)) {
           e.preventDefault()
           e.stopImmediatePropagation()
           if (
@@ -2745,8 +2759,7 @@ function htmlReader(b) {
           if (n) hit(n)
           return
         }
-        const clozeEl = el.closest?.('[data-cloze]')
-        if (clozeEl && d.documentElement.classList.contains('shelf-cloze')) {
+        if (clozeEl && reciting) {
           e.preventDefault()
           e.stopImmediatePropagation()
           clozeEl.classList.toggle('shelf-revealed')
@@ -2880,7 +2893,7 @@ function htmlReader(b) {
       const wasCloze = !!d?.documentElement?.classList.contains('shelf-cloze')
       const wasClean = !!d?.documentElement?.classList.contains('shelf-clean')
       const curTool = tool
-      if (d) b.pos = position()
+      if (d) capture()
       clearHtmlHighlights()
       if (posFrame && w) {
         w.cancelAnimationFrame(posFrame)

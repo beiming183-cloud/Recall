@@ -26,6 +26,8 @@ const quizHTML = `<!doctype html>
   <p id="vocabLine">核心词条：brittle 表示脆性的，核心释义为<span id="clozeWord" data-cloze="1">放弃</span>。</p>
   <section id="summaryCard" class="card">
     <h2>高频考点总结</h2>
+    <button type="button" id="submitCard"><span>提交本题</span></button>
+    <span data-cloze id="cardAnswer">不可逆</span>
     <p>热力学第二定律指出孤立系统的熵永不减少。</p>
   </section>
   <div>
@@ -36,11 +38,15 @@ const quizHTML = `<!doctype html>
     <button id="exportDataBtn" type="button">导出CSV(Data)</button>
     <button id="copyBtn" type="button">复制成绩</button>
   </div>
+  <details id="hint"><summary>提示</summary>练习提示</details>
   <p id="score">未作答</p>
   <p id="probe">static</p>
   <p id="themeEcho">light</p>
   <p style="margin-top: 900px">远端查找关键词：thermodynamics</p>
   <script>
+    document.getElementById('submitCard').onclick = () => {
+      document.getElementById('submitCard').textContent = '已提交'
+    }
     const q1 = document.getElementById('q1')
     const q2 = document.getElementById('q2')
     const scoreEl = document.getElementById('score')
@@ -307,6 +313,16 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
       'AI box keeps subtle tint rather than opaque 54% highlight fill: ' + boxStyle.bg,
     )
 
+    // A box around the whole question must not consume descendant controls.
+    await frame.locator('#submitCard span').click()
+    assert.equal(await frame.locator('#submitCard').textContent(), '已提交', 'boxed button works')
+    await p.click('#cloze')
+    await frame.locator('#cardAnswer').click()
+    assert(await frame.locator('#cardAnswer.shelf-revealed').count(), 'boxed cloze reveals')
+    await frame.locator('#cardAnswer').click()
+    assert.equal(await frame.locator('#cardAnswer.shelf-revealed').count(), 0)
+    await p.click('#cloze')
+
     // Open notes panel -> AI badge, AI filter, and clear AI button work while keeping manual note
     await p.click('#panel')
     assert.equal(await p.locator('#notes .aiTag').count(), 2, 'AI tags rendered in notes panel')
@@ -368,6 +384,34 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     assert.equal(await frame.locator('#score').textContent(), '得分 2/2', 'localStorage restored across reopen')
     assert.equal(await frame.locator('#q1').inputValue(), 'abandon')
     assert.equal(await frame.locator('mark[data-shelf]').count(), 1, 'manual highlight restored across reopen')
+
+    // Reload while a fold and an interactive answer have just changed.
+    await p.evaluate(async () => {
+      const w = document.querySelector('#paper iframe').contentWindow
+      w.document.getElementById('hint').open = true
+      w.localStorage.directKey = '热重载'
+      await ctx.reloadHTML()
+    })
+    assert(await frame.locator('#hint').evaluate(el => el.open), 'reload preserves expanded details')
+    assert.equal(await frame.locator('body').evaluate(el =>
+      el.ownerDocument.defaultView.localStorage.directKey), '热重载')
+    assert.equal(await frame.locator('mark[data-shelf]').count(), 1)
+
+    // Write and leave within the same JS turn, before the storage debounce.
+    await p.evaluate(async () => {
+      const w = document.querySelector('#paper iframe').contentWindow
+      w.localStorage.setItem('lastEdit', '即刻返回')
+      w.sessionStorage.setItem('temporary', '不保存')
+      await document.querySelector('#back').onclick()
+    })
+    const stored = await p.evaluate(async () =>
+      (await api('load')).docs.find(d => d.id === 'quiz').sandboxStorage)
+    assert.equal(stored.lastEdit, '即刻返回', 'pending edits saved before frame teardown')
+    assert.equal(stored.temporary, undefined)
+    await p.click('[data-open="quiz"]')
+    await p.waitForFunction(() => ctx?.ready)
+    assert.equal(await frame.locator('body').evaluate(el =>
+      el.ownerDocument.defaultView.localStorage.getItem('lastEdit')), '即刻返回')
 
     // 10. exportHTML strips scripts safely while preserving marks
     const exportedHtml = await p.evaluate(() => ctx.exportHTML('<section>笔记</section>', ''))
