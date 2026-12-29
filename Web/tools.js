@@ -1244,6 +1244,15 @@ window.nativeAction = (kind, data) => {
     clockActive(data.active)
     return
   }
+  if (kind === 'dragOverlay') {
+    const el = $('dropOverlay')
+    if (el) el.hidden = !data.active
+    return
+  }
+  if (kind === 'importPath') {
+    window.openPathImport?.()
+    return
+  }
   if (
     (kind === 'modifier' || kind === 'recordKey') &&
     captureNativeKey?.(data.key)

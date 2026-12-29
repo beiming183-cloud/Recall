@@ -40,6 +40,9 @@
         <button id="folder" title="打开本地资料库" aria-label="打开本地资料库">
           <i data-icon="folder-open"></i>
         </button>
+        <button id="addPath" title="粘贴或输入文件路径导入 ⇧⌘O" aria-label="从路径导入">
+          <i data-icon="link"></i>
+        </button>
         <button class="primary" id="add">
           <i data-icon="plus"></i>导入资料
         </button>
@@ -305,6 +308,13 @@
     </dialog>
     <div id="shotViewer" hidden role="dialog" aria-label="截图预览">
       <img id="shotViewerImg" alt="笔记截图预览" />
+    </div>
+    <div id="dropOverlay" hidden aria-hidden="true">
+      <div class="dropCard">
+        <i data-icon="download"></i>
+        <strong>松手导入资料</strong>
+        <span>支持 HTML、PDF、Word、PPT、Markdown、TXT</span>
+      </div>
     </div>
     <div id="message" role="status" hidden></div>
     <script src="purify.min.js"></script>

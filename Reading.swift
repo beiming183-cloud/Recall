@@ -4,12 +4,57 @@ import PDFKit
 
 // Native document surface sits between the toolbar and the status bar.
 // Only positions and the user's own annotations cross the WebKit boundary.
+private func droppedFileURLs(from sender: NSDraggingInfo) -> [URL] {
+    (sender.draggingPasteboard.readObjects(
+        forClasses: [NSURL.self],
+        options: [.urlReadingFileURLsOnly: true]
+    ) as? [URL]) ?? []
+}
+
+final class StudyWebView: WKWebView {
+    var dropHandler: (([URL]) -> Void)?
+    var dragStateHandler: ((Bool) -> Void)?
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if !droppedFileURLs(from: sender).isEmpty {
+            dragStateHandler?(true)
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if !droppedFileURLs(from: sender).isEmpty { return .copy }
+        return super.draggingUpdated(sender)
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        dragStateHandler?(false)
+        super.draggingExited(sender)
+    }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = droppedFileURLs(from: sender)
+        if !urls.isEmpty {
+            dragStateHandler?(false)
+            dropHandler?(urls)
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
+}
+
 final class StudyWindow: NSWindow, NSDraggingDestination {
     var route: ((NSEvent) -> Bool)?
     var dropHandler: (([URL]) -> Void)?
-    func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
+    var dragStateHandler: ((Bool) -> Void)?
+    func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard !droppedFileURLs(from: sender).isEmpty else { return [] }
+        dragStateHandler?(true)
+        return .copy
+    }
+    func draggingExited(_ sender: NSDraggingInfo?) {
+        dragStateHandler?(false)
+    }
     func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        let urls = (sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        dragStateHandler?(false)
+        let urls = droppedFileURLs(from: sender)
         dropHandler?(urls)
         return !urls.isEmpty
     }
@@ -999,6 +1044,32 @@ final class StudyPDF: PDFView {
     }
     private let linkHandler=LinkHandler()
     var send: (String,Dict)->Void = {_,_ in}
+    var dropHandler: (([URL]) -> Void)?
+    var dragStateHandler: ((Bool) -> Void)?
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if !droppedFileURLs(from: sender).isEmpty {
+            dragStateHandler?(true)
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if !droppedFileURLs(from: sender).isEmpty { return .copy }
+        return super.draggingUpdated(sender)
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        dragStateHandler?(false)
+        super.draggingExited(sender)
+    }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = droppedFileURLs(from: sender)
+        if !urls.isEmpty {
+            dragStateHandler?(false)
+            dropHandler?(urls)
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
     var docID = ""
     var styleMode = "select"
     var fitMode = "width"

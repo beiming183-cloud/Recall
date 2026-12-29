@@ -154,13 +154,14 @@ function hasExecutableScript(raw) {
     }
   }
   if (!found) return false
-  // Built-in material workbooks stay host-bound via course.js.
+  // Built-in material workbooks and host-managed study-sidebar handouts stay static.
   if (
-    /id=["']wrap["']/.test(raw) &&
-    /id=["']side["']/.test(raw) &&
-    /id=["']chapter["']/.test(raw) &&
-    /data-ch=/.test(raw) &&
-    /data-mode=["']2["']/.test(raw)
+    (/id=["']wrap["']/.test(raw) &&
+      /id=["']side["']/.test(raw) &&
+      /id=["']chapter["']/.test(raw) &&
+      /data-ch=/.test(raw) &&
+      /data-mode=["']2["']/.test(raw)) ||
+    (/data-study-layout\b/.test(raw) && /data-study-sidebar\b/.test(raw))
   )
     return false
   return true
@@ -2432,13 +2433,13 @@ function htmlReader(b) {
       return
     }
     btn.hidden = false
-    btn.setAttribute('aria-pressed', String(interactiveMode))
+    btn.setAttribute('aria-pressed', String(!interactiveMode))
     btn.innerHTML = interactiveMode
-      ? `${icon('sparkles')}<span>互动模式</span>`
-      : `${icon('sparkles')}<span>启用互动</span>`
+      ? `${icon('highlighter')}<span>标注模式</span>`
+      : `${icon('sparkles')}<span>返回互动</span>`
     btn.title = interactiveMode
-      ? '当前为离线互动模式（点击切回标注模式以划词高亮/遮挡背诵）'
-      : '检测到页面包含交互脚本，点击在离线沙箱中完整运行'
+      ? '切至静态标注模式以划词高亮、记批注或遮挡背诵'
+      : '返回完整离线互动模式'
     btn.onclick = () => switchHtmlMode(!interactiveMode)
   }
   async function switchHtmlMode(nextInteractive) {
@@ -2457,7 +2458,7 @@ function htmlReader(b) {
     lastRawHtml = html
     window.removeEventListener('message', onSandboxMessage)
     hasScript = simple ? hasExecutableScript(html) : false
-    interactiveMode = hasScript && b.htmlMode === 'interactive'
+    interactiveMode = hasScript && b.htmlMode !== 'static'
     // Always replace the iframe on reload/mode switch so WebKit never carries stale sandbox flags.
     if (isReload && f.isConnected) {
       const nf = document.createElement('iframe')

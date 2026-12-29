@@ -24,7 +24,7 @@ fi
 cp node_modules/lucide-static/LICENSE "$r/Lucide-LICENSE"
 python3 - <<'PY' > "$r/icons.js"
 import json,pathlib
-data={s:pathlib.Path('node_modules/lucide-static/icons/'+s+'.svg').read_text() for s in 'sun moon graduation-cap corner-up-left sliders-horizontal sparkles book-open-check eye eye-off keyboard arrow-up-down text-cursor-input tags shuffle settings-2 library-big book-open headphones file-text folder clock-3 notebook-pen highlighter pencil plus search x check chevron-left chevron-right ellipsis trash-2 download folder-open panel-right sticky-note bookmark minus arrow-up-right chevrons-up-down square-dashed-mouse-pointer archive-restore arrow-left arrow-right chevron-up rectangle-horizontal bold underline strikethrough undo-2 redo-2 panel-left mouse-pointer-2 eraser scan move-horizontal rows-2 layout-grid list chevron-down'.split()}
+data={s:pathlib.Path('node_modules/lucide-static/icons/'+s+'.svg').read_text() for s in 'sun moon graduation-cap corner-up-left sliders-horizontal sparkles book-open-check eye eye-off keyboard arrow-up-down text-cursor-input tags shuffle settings-2 library-big book-open headphones file-text folder clock-3 notebook-pen highlighter pencil plus search x check chevron-left chevron-right ellipsis trash-2 download folder-open panel-right sticky-note bookmark minus arrow-up-right chevrons-up-down square-dashed-mouse-pointer archive-restore arrow-left arrow-right chevron-up rectangle-horizontal bold underline strikethrough undo-2 redo-2 panel-left mouse-pointer-2 eraser scan move-horizontal rows-2 layout-grid list chevron-down link'.split()}
 data['eraser']=pathlib.Path('Web/eraser.svg').read_text()
 print('const icons='+json.dumps(data))
 PY

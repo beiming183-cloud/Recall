@@ -899,6 +899,51 @@ async function acceptImport(items, external) {
   if (fresh.length === 1) bookInfo(fresh[0])
 }
 $('add').onclick = async () => window.addImportedBooks(await api('import'))
+function looksLikeFilePath(raw) {
+  const line = String(raw || '')
+    .trim()
+    .split(/\r?\n/)
+    .find((s) => s.trim())
+  if (!line) return false
+  const cleaned = line
+    .trim()
+    .replace(/^[-*•]\s+/, '')
+    .replace(/^\[[^\]]*\]\((.*)\)$/, '$1')
+    .replace(/^['"`]|['"`]$/g, '')
+    .trim()
+  return (
+    /^(?:\/|~\/|file:\/\/)/i.test(cleaned) &&
+    /\.(?:html?|pdf|docx|pptx?|md|markdown|txt)$/i.test(cleaned)
+  )
+}
+async function openPathImport(prefill = '') {
+  if ($('modal').open) return
+  const ok = await dialog(
+    '从路径导入资料',
+    `<label>文件路径（可一次粘贴多行）<textarea id="pathInput" placeholder="/Users/.../英语默写练习.html&#10;或 ~/Downloads/讲义.pdf&#10;或 file:///...（自动去掉引号、反引号与 Markdown 链接）">${esc(prefill)}</textarea></label><p class="helper">直接粘贴 AI 给出的深层路径即可，按 ⌘Enter 确认导入。</p>`,
+    '导入',
+  )
+  if (!ok) return
+  const text = ($('pathInput')?.value || '').trim()
+  if (!text) return
+  try {
+    const items = await api('importPaths', { text })
+    if (items?.length) await window.addImportedBooks(items, items.length === 1)
+  } catch (e) {
+    notify(e.message || String(e))
+  }
+}
+window.openPathImport = openPathImport
+if ($('addPath')) $('addPath').onclick = () => openPathImport()
+window.addEventListener?.('paste', (e) => {
+  if (book || $('modal').open) return
+  const active = document.activeElement
+  if (active?.matches?.('input,textarea,select,[contenteditable]')) return
+  const text = e.clipboardData?.getData('text/plain') || ''
+  if (!looksLikeFilePath(text)) return
+  e.preventDefault()
+  openPathImport(text.trim())
+})
 $('folder').onclick = () => api('folder')
 function shelfButtons() {
   return Array.from($('shelf').querySelectorAll('.book .open[data-open]'))

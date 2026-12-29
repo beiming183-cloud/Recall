@@ -885,24 +885,24 @@ h2 {
   color: var(--accent);
 }
 #htmlMode {
-  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line));
-  background: color-mix(in srgb, var(--accent) 9%, transparent);
-  color: var(--accent);
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
   font-weight: 500;
   padding: 5px 10px;
   border-radius: 999px;
 }
 #htmlMode:hover {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  color: var(--accent);
 }
 #htmlMode[aria-pressed='true'] {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
 }
 #htmlMode[aria-pressed='true']:hover {
-  color: #fff;
-  filter: brightness(1.06);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
 }
 #reader.interactive
   :is(#conceal, #cloze, #clozeActions, #tools, #toolBarSub, #collapse) {
@@ -932,6 +932,55 @@ h2 {
 }
 #message {
   background: #1d1d1f;
+}
+#dropOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9000;
+  background: rgba(248, 250, 253, 0.78);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+#dropOverlay[hidden] {
+  display: none;
+}
+html[data-theme='dark'] #dropOverlay {
+  background: rgba(20, 20, 22, 0.78);
+}
+#dropOverlay .dropCard {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 36px 52px;
+  border-radius: 18px;
+  border: 2px dashed var(--accent);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.14);
+}
+#dropOverlay .dropCard svg {
+  width: 30px;
+  height: 30px;
+  color: var(--accent);
+}
+#dropOverlay .dropCard strong {
+  font-size: 18px;
+  font-weight: 600;
+}
+#dropOverlay .dropCard span {
+  font-size: 13px;
+  color: var(--muted);
+}
+#pathInput {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+  min-height: 92px;
 }
 @media (max-width: 1000px) {
   #home header {

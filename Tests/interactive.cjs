@@ -133,6 +133,9 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
               }
               if (m.cmd === 'html') return window.readDoc(m.id)
               if (m.cmd === 'watchHTML' || m.cmd === 'keys') return true
+              if (m.cmd === 'importPaths') {
+                return [{ kind: 'html', id: 'plain', title: '纯静态页', course: '英语' }]
+              }
               if (m.cmd === 'export') {
                 await window.recordExport({ name: m.name, base64: m.base64, text: m.text })
                 return true
@@ -151,28 +154,32 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     await p.goto(pathToFileURL(path.join(root, 'index.html')).href)
     p.setDefaultTimeout(8000)
 
+    // 0. Drag overlay toggle & path-based import dialog
+    await p.evaluate(() => window.nativeAction('dragOverlay', { active: true }))
+    assert(await p.locator('#dropOverlay').isVisible(), 'dropOverlay visible on drag')
+    await p.evaluate(() => window.nativeAction('dragOverlay', { active: false }))
+    assert(await p.locator('#dropOverlay').isHidden(), 'dropOverlay hidden after drag')
+    await p.click('#addPath')
+    await p.fill('#pathInput', '`/Users/demo/deep/dir/英语默写练习.html`')
+    await p.click('#ok')
+    await p.waitForFunction(() => ctx?.ready)
+    await p.click('#back')
+
     // 1. Plain HTML has no interactive toggle button
     await p.click('[data-open="plain"]')
     await p.waitForFunction(() => ctx?.ready)
     assert(await p.locator('#htmlMode').isHidden(), 'plain html hides #htmlMode')
     await p.click('#back')
 
-    // 2. Scripted HTML opens in safe static mode by default and shows #htmlMode
+    // 2. Scripted HTML opens directly in offline interactive sandbox mode (no extra click)
     await p.click('[data-open="quiz"]')
     await p.waitForFunction(() => ctx?.ready)
     assert(await p.locator('#htmlMode').isVisible(), 'scripted html shows #htmlMode')
     assert.equal(await p.locator('#htmlMode').getAttribute('aria-pressed'), 'false')
     const frame = p.frameLocator('#paper iframe')
-    assert.equal(await frame.locator('#probe').textContent(), 'static', 'script does not run in static mode')
-
-    // 3. Switch to offline interactive sandbox mode
-    await p.click('#htmlMode')
-    await p.waitForFunction(
-      () => document.getElementById('htmlMode')?.getAttribute('aria-pressed') === 'true',
-    )
     assert(
       await p.locator('#reader').evaluate((el) => el.classList.contains('interactive')),
-      'reader has interactive class',
+      'reader opens directly in interactive class',
     )
     const sandboxAttr = await p.locator('#paper iframe').getAttribute('sandbox')
     assert(
@@ -235,22 +242,25 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     await p.click('#back')
     await p.click('[data-open="quiz"]')
     await p.waitForFunction(() => ctx?.ready)
-    assert.equal(await p.locator('#htmlMode').getAttribute('aria-pressed'), 'true', 'interactive mode remembered')
+    assert(
+      await p.locator('#reader').evaluate((el) => el.classList.contains('interactive')),
+      'interactive mode remembered',
+    )
     assert.equal(await frame.locator('#score').textContent(), '得分 2/2', 'localStorage restored across reopen')
     assert.equal(await frame.locator('#q1').inputValue(), 'abandon')
 
-    // 10. Toggle back to static annotation mode -> cloze & plain DOM work, storage stays intact
+    // 10. Toggle to static annotation mode -> scripts stripped, storage stays intact
     await p.click('#htmlMode')
     await p.waitForFunction(
-      () => document.getElementById('htmlMode')?.getAttribute('aria-pressed') === 'false',
+      () => document.getElementById('htmlMode')?.getAttribute('aria-pressed') === 'true',
     )
     assert.equal(await frame.locator('#probe').textContent(), 'static')
     assert.equal(await frame.locator('script').count(), 0, 'static mode strips scripts')
 
-    // Export HTML from interactive mode does not throw
+    // Return to interactive mode & verify exportHTML from interactive mode does not throw
     await p.click('#htmlMode')
     await p.waitForFunction(
-      () => document.getElementById('htmlMode')?.getAttribute('aria-pressed') === 'true',
+      () => document.getElementById('htmlMode')?.getAttribute('aria-pressed') === 'false',
     )
     const exportedHtml = await p.evaluate(() => ctx.exportHTML('<section>笔记</section>', ''))
     assert(exportedHtml.includes('英语默写自测') && !exportedHtml.includes('<script'), 'exportHTML sanitizes safely')

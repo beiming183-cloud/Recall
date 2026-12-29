@@ -187,7 +187,7 @@ func add(_ url:URL) throws -> Dict {
     return ["id":id,"title":url.deletingPathExtension().lastPathComponent,"kind":kind,"course":"其他资料"]
 }
 class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
-    var web:WKWebView!
+    var web:StudyWebView!
     var win:NSWindow!
     let viewer=StudyPDF(frame:.zero)
     let storage=DispatchQueue(label:"local.review.shelf.data",qos:.userInitiated)
@@ -665,9 +665,51 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         }
         step(0)
     }
+    private static let supportedImportExts: Set<String> = ["html","htm","pdf","docx","pptx","ppt","md","markdown","txt"]
+    private func normalizePathLine(_ rawLine: String) -> URL? {
+        var s = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { return nil }
+        for prefix in ["- ", "* ", "• "] {
+            if s.hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        if let open = s.range(of: "]("), s.hasPrefix("["), s.hasSuffix(")") {
+            s = String(s[open.upperBound..<s.index(before: s.endIndex)]).trimmingCharacters(in: .whitespaces)
+        }
+        while s.count >= 2 && ((s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) || (s.hasPrefix("`") && s.hasSuffix("`"))) {
+            s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+        }
+        if s.isEmpty { return nil }
+        if s.lowercased().hasPrefix("file://") {
+            if let u = URL(string: s), u.isFileURL { return u.standardizedFileURL }
+            let stripped = String(s.dropFirst("file://".count))
+            let decoded = stripped.removingPercentEncoding ?? stripped
+            return URL(fileURLWithPath: (decoded as NSString).expandingTildeInPath).standardizedFileURL
+        }
+        let expanded = (s as NSString).expandingTildeInPath
+        if fm.fileExists(atPath: expanded) {
+            return URL(fileURLWithPath: expanded).standardizedFileURL
+        }
+        if expanded.contains("\\") {
+            let unescaped = expanded.replacingOccurrences(of: #"\\(.)"#, with: "$1", options: .regularExpression)
+            if fm.fileExists(atPath: unescaped) {
+                return URL(fileURLWithPath: unescaped).standardizedFileURL
+            }
+        }
+        return URL(fileURLWithPath: expanded).standardizedFileURL
+    }
     func importFiles(_ urls:[URL]) {
-        let accepted=urls.filter{["html","htm","pdf","docx","pptx","ppt","md","markdown","txt"].contains($0.pathExtension.lowercased())}
-        guard !accepted.isEmpty else{return}
+        let accepted=urls.filter{
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: $0.path, isDirectory: &isDir) && !isDir.boolValue && Self.supportedImportExts.contains($0.pathExtension.lowercased())
+        }
+        guard !accepted.isEmpty else{
+            if !urls.isEmpty {
+                emit("message", ["text": "请拖入支持的文件格式（HTML、PDF、Word、PPT、Markdown 或 TXT）"])
+            }
+            return
+        }
         if accepted.contains(where: { ["docx","pptx"].contains($0.pathExtension.lowercased()) }) {
             emit("message", ["text": "正在排版文档，请稍候…"])
         }
@@ -691,7 +733,7 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
             for (name,action,key) in list {m.addItem(withTitle:name,action:NSSelectorFromString(action),keyEquivalent:key)}
         }
         submenu("Recall",[("隐藏Recall","hide:","h"),("退出Recall","terminate:","q")])
-        submenu("文件",[("导入资料","importBook","o"),("关闭窗口","performClose:","w")])
+        submenu("文件",[("导入资料…","importBook","o"),("从路径导入…","importPath","O"),("关闭窗口","performClose:","w")])
         submenu("编辑",[("撤销","undo:","z"),("重做","redo:","Z"),("剪切","cut:","x"),("复制","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")])
         submenu("窗口",[("最小化","performMiniaturize:","m"),("缩放","performZoom:","")])
         submenu("帮助",[("使用指南","showManual",""),("快捷键","showBacklog","")])
@@ -703,9 +745,10 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         let cfg=WKWebViewConfiguration()
         cfg.userContentController.addScriptMessageHandler(self,contentWorld:.page,name:"shelf")
         cfg.mediaTypesRequiringUserActionForPlayback=[]
-        web=WKWebView(frame:NSRect(x:0,y:0,width:1210,height:785),configuration:cfg)
+        web=StudyWebView(frame:NSRect(x:0,y:0,width:1210,height:785),configuration:cfg)
         web.navigationDelegate=self
         web.uiDelegate=self
+        web.registerForDraggedTypes([.fileURL])
         win=StudyWindow(contentRect:web.frame,styleMask:[.titled,.closable,.resizable,.miniaturizable],backing:.buffered,defer:false)
         win.title="Recall"
         win.acceptsMouseMovedEvents=true
@@ -723,7 +766,17 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         win.isReleasedWhenClosed=false
         win.delegate=self
         win.registerForDraggedTypes([.fileURL])
-        (win as? StudyWindow)?.dropHandler={ [weak self] urls in self?.importFiles(urls) }
+        viewer.registerForDraggedTypes([.fileURL])
+        let onDrop: ([URL]) -> Void = { [weak self] urls in self?.importFiles(urls) }
+        let onDragState: (Bool) -> Void = { [weak self] active in
+            self?.emit("dragOverlay", ["active": active])
+        }
+        (win as? StudyWindow)?.dropHandler = onDrop
+        (win as? StudyWindow)?.dragStateHandler = onDragState
+        web.dropHandler = onDrop
+        web.dragStateHandler = onDragState
+        viewer.dropHandler = onDrop
+        viewer.dragStateHandler = onDragState
         #if VERIFY
         showManual();showBacklog();precondition(helpWindows.count==2)
         win.setFrameOrigin(NSPoint(x:-9000,y:-9000))
@@ -779,6 +832,7 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
     @objc func showManual(){showDocument("Guide")}
     @objc func showBacklog(){showDocument("RecallShortcuts")}
     @objc func importBook(){web.evaluateJavaScript("document.getElementById('add').click()")}
+    @objc func importPath(){emit("importPath",[:])}
     func webView(_ w:WKWebView,decidePolicyFor a:WKNavigationAction,decisionHandler:@escaping(WKNavigationActionPolicy)->Void){
         let u=a.request.url
         let ok = (a.targetFrame?.isMainFrame == true && u?.path == res.appendingPathComponent("index.html").path) || u?.scheme=="about"
@@ -1067,6 +1121,35 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                         case .success(let info): replyHandler(info, nil)
                         case .failure(let err): replyHandler(nil, err.localizedDescription)
                         }
+                    }
+                }
+            case "importPaths":
+                guard let rawText = m["text"] as? String else { throw fail("请输入文件路径") }
+                let urls = rawText
+                    .components(separatedBy: .newlines)
+                    .compactMap { normalizePathLine($0) }
+                guard !urls.isEmpty else { throw fail("未识别到有效的文件路径") }
+                var valid: [URL] = []
+                for u in urls {
+                    var isDir: ObjCBool = false
+                    guard fm.fileExists(atPath: u.path, isDirectory: &isDir) else {
+                        throw fail("找不到文件：\(u.path)")
+                    }
+                    guard !isDir.boolValue else {
+                        throw fail("不能直接导入文件夹，请输入具体文件路径：\(u.lastPathComponent)")
+                    }
+                    guard Self.supportedImportExts.contains(u.pathExtension.lowercased()) else {
+                        throw fail("不支持的文件格式：\(u.lastPathComponent)（支持 HTML、PDF、Word、PPT、Markdown、TXT）")
+                    }
+                    valid.append(u)
+                }
+                if valid.contains(where: { ["docx","pptx"].contains($0.pathExtension.lowercased()) }) {
+                    self.emit("message", ["text": "正在排版文档，请稍候…"])
+                }
+                self.importBooks(valid) { res in
+                    switch res {
+                    case .success(let items): replyHandler(items, nil)
+                    case .failure(let err): replyHandler(nil, err.localizedDescription)
                     }
                 }
             case "import","old":

@@ -924,7 +924,7 @@ async function exportDialog(marks, b) {
           const guide =
             b.kind === 'pdf'
               ? '梳理难点、讲解题目或生成复习卡片。'
-              : '修改或优化这份 HTML（可直接原地编辑该 HTML 文件，阅读器会自动热重载；若包含交互脚本请保持单文件离线自包含，状态用 localStorage、导出用标准 <a download>，切至互动模式即可完整运行；静态标注与遮挡背诵尽量保持已高亮句子的措辞稳定，新增知识点可加 data-cloze="1"）。'
+              : '修改或优化这份 HTML（可直接原地编辑该 HTML 文件，阅读器会自动热重载；若包含交互脚本请保持单文件离线自包含，状态用 localStorage、导出用标准 <a download>，导入后自动完整运行；静态讲义与标注请尽量保持已高亮句子的措辞稳定，新增知识点可加 data-cloze="1"）。'
           const prompt = [
             `我用「Recall」在读《${b.title}》：`,
             `- 原文件：${paths.source}`,
