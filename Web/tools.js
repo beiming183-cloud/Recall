@@ -1193,6 +1193,12 @@ function setupTools(b) {
   if (!activeTabs.includes(b.id)) activeTabs.push(b.id)
   drawTabs()
   $('reader').classList.toggle('pdf', b.kind === 'pdf')
+  $('reader').classList.remove('interactive')
+  if ($('htmlMode')) {
+    $('htmlMode').hidden = true
+    $('htmlMode').onclick = null
+    $('htmlMode').setAttribute('aria-pressed', 'false')
+  }
   $('toc').hidden = true
   $('htmlFind').hidden = true
   $('outline').hidden = true

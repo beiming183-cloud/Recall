@@ -884,6 +884,30 @@ h2 {
 #reader header button:hover {
   color: var(--accent);
 }
+#htmlMode {
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  color: var(--accent);
+  font-weight: 500;
+  padding: 5px 10px;
+  border-radius: 999px;
+}
+#htmlMode:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+#htmlMode[aria-pressed='true'] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+#htmlMode[aria-pressed='true']:hover {
+  color: #fff;
+  filter: brightness(1.06);
+}
+#reader.interactive
+  :is(#conceal, #cloze, #clozeActions, #tools, #toolBarSub, #collapse) {
+  display: none !important;
+}
 #desk {
   height: calc(100vh - 54px);
 }

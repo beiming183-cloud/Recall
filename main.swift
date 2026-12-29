@@ -186,7 +186,7 @@ func add(_ url:URL) throws -> Dict {
     if !fm.fileExists(atPath:dst.path){try bytes.write(to:dst,options:.atomic)}
     return ["id":id,"title":url.deletingPathExtension().lastPathComponent,"kind":kind,"course":"其他资料"]
 }
-class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WKNavigationDelegate, NSWindowDelegate {
+class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
     var web:WKWebView!
     var win:NSWindow!
     let viewer=StudyPDF(frame:.zero)
@@ -705,6 +705,7 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         cfg.mediaTypesRequiringUserActionForPlayback=[]
         web=WKWebView(frame:NSRect(x:0,y:0,width:1210,height:785),configuration:cfg)
         web.navigationDelegate=self
+        web.uiDelegate=self
         win=StudyWindow(contentRect:web.frame,styleMask:[.titled,.closable,.resizable,.miniaturizable],backing:.buffered,defer:false)
         win.title="Recall"
         win.acceptsMouseMovedEvents=true
@@ -782,6 +783,43 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         let u=a.request.url
         let ok = (a.targetFrame?.isMainFrame == true && u?.path == res.appendingPathComponent("index.html").path) || u?.scheme=="about"
         decisionHandler(ok ? .allow:.cancel)
+    }
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        #if VERIFY
+        completionHandler()
+        #else
+        let a = NSAlert()
+        a.messageText = "页面提示"
+        a.informativeText = String(message.prefix(1000))
+        a.addButton(withTitle: "好")
+        a.beginSheetModal(for: win) { _ in completionHandler() }
+        #endif
+    }
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        #if VERIFY
+        completionHandler(true)
+        #else
+        let a = NSAlert()
+        a.messageText = "页面确认"
+        a.informativeText = String(message.prefix(1000))
+        a.addButton(withTitle: "确定")
+        a.addButton(withTitle: "取消")
+        a.beginSheetModal(for: win) { res in completionHandler(res == .alertFirstButtonReturn) }
+        #endif
+    }
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+        #if VERIFY
+        completionHandler(defaultText ?? "")
+        #else
+        let a = NSAlert()
+        a.messageText = String(prompt.prefix(300))
+        a.addButton(withTitle: "确定")
+        a.addButton(withTitle: "取消")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        input.stringValue = defaultText ?? ""
+        a.accessoryView = input
+        a.beginSheetModal(for: win) { res in completionHandler(res == .alertFirstButtonReturn ? input.stringValue : nil) }
+        #endif
     }
     func webView(_ w:WKWebView,didFinish navigation:WKNavigation!){
         ready=true
@@ -1055,12 +1093,30 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                 }
             case "publish":try publish(m,replyHandler)
             case "export":
-                let panel=NSSavePanel();panel.nameFieldStringValue=(m["name"] as? String) ?? "复习笔记.md"
+                let rawName = ((m["name"] as? String) ?? "复习笔记.md").trimmingCharacters(in: .whitespacesAndNewlines)
+                let safeName = (rawName as NSString).lastPathComponent
+                let finalName = safeName.isEmpty || safeName == "." || safeName == ".." ? "导出文件.txt" : safeName
+                let payloadData: Data
+                if let b64 = m["base64"] as? String {
+                    guard b64.utf8.count <= 36_000_000, let decoded = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else {
+                        throw fail("导出文件内容无效或过大")
+                    }
+                    payloadData = decoded
+                } else {
+                    payloadData = Data((m["text"] as? String ?? "").utf8)
+                }
+                let panel=NSSavePanel();panel.nameFieldStringValue=finalName
                 panel.beginSheetModal(for:win){result in
                     guard result == .OK,let url=panel.url else {replyHandler(false,nil);return}
-                    do{try (m["text"] as? String ?? "").write(to:url,atomically:true,encoding:.utf8);replyHandler(true,nil)}
+                    do{try payloadData.write(to:url,options:.atomic);replyHandler(true,nil)}
                     catch{replyHandler(nil,error.localizedDescription)}
                 }
+            case "copyText":
+                guard let text = m["text"] as? String, text.utf8.count <= 524_288 else { throw fail("复制内容无效或过大") }
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+                replyHandler(true, nil)
             case "courseLink":
                 guard let raw=m["url"] as? String,let url=URL(string:raw),url.scheme=="https",
                       let host=url.host,["whut.ai-augmented.com","www.maruwa-g.com"].contains(host),

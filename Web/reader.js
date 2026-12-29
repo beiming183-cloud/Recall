@@ -130,13 +130,203 @@ function locateQuote(txt, r) {
   }
   return null
 }
+function hasExecutableScript(raw) {
+  if (!raw || !/<script\b/i.test(raw)) return false
+  const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi
+  let m,
+    found = false
+  while ((m = re.exec(raw))) {
+    const attrs = m[1] || ''
+    const tm = attrs.match(
+      /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i,
+    )
+    const t = (tm?.[1] || tm?.[2] || tm?.[3] || '').trim().toLowerCase()
+    if (
+      t &&
+      t !== 'text/javascript' &&
+      t !== 'application/javascript' &&
+      t !== 'module'
+    )
+      continue
+    if (m[2].trim() || /\bsrc\s*=/i.test(attrs)) {
+      found = true
+      break
+    }
+  }
+  if (!found) return false
+  // Built-in material workbooks stay host-bound via course.js.
+  if (
+    /id=["']wrap["']/.test(raw) &&
+    /id=["']side["']/.test(raw) &&
+    /id=["']chapter["']/.test(raw) &&
+    /data-ch=/.test(raw) &&
+    /data-mode=["']2["']/.test(raw)
+  )
+    return false
+  return true
+}
+function safeInlineJson(value) {
+  return JSON.stringify(value)
+    .replaceAll('<', '\\u003c')
+    .replaceAll('>', '\\u003e')
+    .replaceAll('&', '\\u0026')
+    .replaceAll('\u2028', '\\u2028')
+    .replaceAll('\u2029', '\\u2029')
+}
+function buildInteractiveHTML(raw, token, initialStorage, opts = {}) {
+  const cleanStore = {}
+  if (initialStorage && typeof initialStorage === 'object') {
+    for (const [k, v] of Object.entries(initialStorage)) {
+      if (typeof k === 'string' && typeof v === 'string') cleanStore[k] = v
+    }
+  }
+  const boot = {
+    token,
+    storage: cleanStore,
+    theme: opts.theme || 'light',
+    zoom: Number.isFinite(opts.zoom) && opts.zoom > 0 ? opts.zoom : 1,
+    font: Number.isFinite(opts.font) && opts.font > 0 ? opts.font : 100,
+    scrollTop: Number.isFinite(opts.scrollTop) ? Math.max(0, opts.scrollTop) : 0,
+  }
+  const csp =
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\' blob: data:; style-src \'unsafe-inline\' blob: data:; img-src data: blob:; font-src data: blob:; media-src data: blob:; worker-src blob:; connect-src blob: data:; form-action \'self\' javascript:; base-uri \'none\'">'
+  const findStyle =
+    '<style data-shelf-sandbox="1">::highlight(shelf-find){background-color:rgba(250,216,89,0.40);color:inherit}::highlight(shelf-find-active){background-color:rgba(245,158,11,0.56);color:#111}</style>'
+  const shim =
+    '<' +
+    'script>(function(){' +
+    'const B=' +
+    safeInlineJson(boot) +
+    ';const T=B.token;' +
+    'const send=(m)=>{try{window.parent.postMessage(Object.assign({__shelf:T},m),"*")}catch(_){}};' +
+    // Proxy-backed Storage shim so localStorage/sessionStorage work synchronously in opaque sandbox origin.
+    'function makeStorage(seed,persist){' +
+    'const map=Object.create(null);' +
+    'if(seed)for(const k of Object.keys(seed))map[k]=String(seed[k]);' +
+    'let timer=0;' +
+    'const dump=()=>{const o={};for(const k of Object.keys(map))o[k]=map[k];return o};' +
+    'const flush=()=>{timer=0;if(persist)send({type:"storage",data:dump()})};' +
+    'const sync=()=>{if(!persist)return;clearTimeout(timer);timer=setTimeout(flush,100)};' +
+    'if(persist)window.addEventListener("pagehide",()=>{if(timer){clearTimeout(timer);flush()}});' +
+    'const api={' +
+    'get length(){return Object.keys(map).length},' +
+    'key(i){const ks=Object.keys(map);return i>=0&&i<ks.length?ks[i]:null},' +
+    'getItem(k){const s=String(k);return Object.prototype.hasOwnProperty.call(map,s)?map[s]:null},' +
+    'setItem(k,v){map[String(k)]=String(v);sync()},' +
+    'removeItem(k){delete map[String(k)];sync()},' +
+    'clear(){for(const k of Object.keys(map))delete map[k];sync()}' +
+    '};' +
+    'const reserved=new Set(["length","key","getItem","setItem","removeItem","clear"]);' +
+    'return new Proxy(api,{' +
+    'get(t,p){if(typeof p==="symbol"||reserved.has(p))return typeof t[p]==="function"?t[p].bind(t):t[p];return Object.prototype.hasOwnProperty.call(map,p)?map[p]:undefined},' +
+    'set(t,p,v){if(typeof p==="symbol"||reserved.has(p))return false;t.setItem(p,v);return true},' +
+    'deleteProperty(t,p){if(typeof p==="symbol"||reserved.has(p))return false;t.removeItem(p);return true},' +
+    'has(t,p){return reserved.has(p)||Object.prototype.hasOwnProperty.call(map,p)},' +
+    'ownKeys(){return Object.keys(map)},' +
+    'getOwnPropertyDescriptor(t,p){if(Object.prototype.hasOwnProperty.call(map,p))return{enumerable:true,configurable:true,writable:true,value:map[p]};return Object.getOwnPropertyDescriptor(t,p)}' +
+    '})}' +
+    'const ls=makeStorage(B.storage,true),ss=makeStorage(null,false);' +
+    'try{Object.defineProperty(window,"localStorage",{configurable:true,get:()=>ls})}catch(_){}' +
+    'try{Object.defineProperty(window,"sessionStorage",{configurable:true,get:()=>ss})}catch(_){}' +
+    // Clipboard writeText bridge for opaque sandbox origin.
+    'try{const cb={writeText:(text)=>{send({type:"clipboard",text:String(text??"")});return Promise.resolve()}};' +
+    'if(navigator.clipboard&&typeof navigator.clipboard==="object"){try{navigator.clipboard.writeText=cb.writeText}catch(_){Object.defineProperty(navigator,"clipboard",{configurable:true,get:()=>cb})}}' +
+    'else{Object.defineProperty(navigator,"clipboard",{configurable:true,get:()=>cb})}}catch(_){}' +
+    // Download bridge for <a download> with blob: and data: URLs (including detached anchors).
+    'function bytesToB64(buf){const u=new Uint8Array(buf);let s="";const step=0x8000;for(let i=0;i<u.length;i+=step)s+=String.fromCharCode.apply(null,u.subarray(i,i+step));return btoa(s)}' +
+    'async function exportHref(href,name){' +
+    'if(!href||typeof href!=="string")return false;' +
+    'const fname=(name&&String(name).trim())||"导出文件.txt";' +
+    'if(href.startsWith("data:")){' +
+    'const comma=href.indexOf(",");if(comma<0)return false;' +
+    'const meta=href.slice(5,comma),body=href.slice(comma+1);' +
+    'let b64="";if(/;base64/i.test(meta)){b64=body.replace(/\\s+/g,"")}else{const txt=decodeURIComponent(body);b64=bytesToB64(new TextEncoder().encode(txt))}' +
+    'if(b64.length<=34000000){send({type:"download",name:fname,base64:b64});return true}return false}' +
+    'if(href.startsWith("blob:")){' +
+    'try{const r=await fetch(href);const buf=await r.arrayBuffer();if(buf.byteLength<=25000000){send({type:"download",name:fname,base64:bytesToB64(buf)});return true}}catch(_){}' +
+    'return false}return false}' +
+    'const origClick=HTMLAnchorElement.prototype.click;' +
+    'HTMLAnchorElement.prototype.click=function(){' +
+    'const href=this.getAttribute("href")||this.href||"";' +
+    'if(this.hasAttribute("download")&&(href.startsWith("blob:")||href.startsWith("data:"))){exportHref(href,this.getAttribute("download"));return}' +
+    'return origClick.apply(this,arguments)};' +
+    'document.addEventListener("click",(e)=>{' +
+    'const a=e.target&&e.target.closest?e.target.closest("a[download]"):null;if(!a)return;' +
+    'const href=a.getAttribute("href")||a.href||"";' +
+    'if(href.startsWith("blob:")||href.startsWith("data:")){e.preventDefault();exportHref(href,a.getAttribute("download"))}' +
+    '},true);' +
+    // Theme, zoom, font, find, progress, and shortcut sync with host.
+    'function applyTheme(t){const root=document.documentElement;if(!root)return;root.dataset.shelfTheme=t||"light";root.style.colorScheme=t==="dark"?"dark":"light";try{window.dispatchEvent(new CustomEvent("shelf-theme",{detail:t||"light"}))}catch(_){}}' +
+    'function applyZoom(z){const root=document.documentElement;if(!root)return;root.style.zoom=Math.abs(z-1)<0.001?"":String(z);queueProgress()}' +
+    'function applyFont(f){const root=document.documentElement;if(!root)return;root.style.fontSize=Math.abs(f-100)<0.5?"":f+"%";queueProgress()}' +
+    'let pTimer=0;function reportProgress(){pTimer=0;const root=document.documentElement;const vh=Math.max(120,window.innerHeight||(root&&root.clientHeight)||600);const sh=Math.max(vh,(root&&root.scrollHeight)||0,(document.body&&document.body.scrollHeight)||0);send({type:"progress",top:Math.max(0,window.scrollY||0),height:sh,client:vh})}' +
+    'function queueProgress(){if(!pTimer)pTimer=setTimeout(reportProgress,60)}' +
+    'window.addEventListener("scroll",queueProgress,{passive:true});' +
+    'window.addEventListener("resize",queueProgress,{passive:true});' +
+    'let fQuery="",fRanges=[],fIdx=-1;' +
+    'function paintFind(){const reg=window.CSS&&window.CSS.highlights;if(!reg)return;if(!fRanges.length){reg.delete("shelf-find");reg.delete("shelf-find-active");return}' +
+    'const pass=fRanges.filter((_,i)=>i!==fIdx);if(pass.length)reg.set("shelf-find",new Highlight(...pass));else reg.delete("shelf-find");' +
+    'if(fRanges[fIdx])reg.set("shelf-find-active",new Highlight(fRanges[fIdx]));else reg.delete("shelf-find-active")}' +
+    'function clearFind(){fQuery="";fRanges=[];fIdx=-1;paintFind()}' +
+    'function collectFind(q){if(!document.body||!q)return[];const needle=q.toLowerCase();const skip="script,style,template,noscript,svg,[hidden]";const out=[];const w=document.createTreeWalker(document.body,4);let n;while((n=w.nextNode())){if(!n.data)continue;const p=n.parentElement;if(!p||p.closest(skip))continue;const low=n.data.toLowerCase();if(low.length!==n.data.length)continue;for(let pos=0;(pos=low.indexOf(needle,pos))>=0;pos+=needle.length){const r=document.createRange();r.setStart(n,pos);r.setEnd(n,pos+needle.length);out.push(r)}}return out}' +
+    'function runFind(q,rev,step){if(!q){clearFind();send({type:"findResult",index:0,total:null});return}' +
+    'const stale=fRanges.length>0&&!(fRanges[0].startContainer&&fRanges[0].startContainer.isConnected);' +
+    'if(q!==fQuery||stale){fQuery=q;fRanges=collectFind(q);if(!fRanges.length){fIdx=-1;paintFind();send({type:"findResult",index:0,total:0});return}' +
+    'fIdx=rev?fRanges.length-1:Math.max(0,fRanges.findIndex((r)=>r.getBoundingClientRect().bottom>=40))}' +
+    'else if(fRanges.length&&step){fIdx=(fIdx+(rev?-1:1)+fRanges.length)%fRanges.length}' +
+    'paintFind();const cur=fRanges[fIdx];if(cur){for(let p=cur.startContainer.parentElement;p;p=p.parentElement)if(p.tagName==="DETAILS"&&!p.open)p.open=true;const rc=cur.getBoundingClientRect();if(rc.height||rc.width)window.scrollTo(window.scrollX,Math.max(0,window.scrollY+rc.top-Math.max(90,(window.innerHeight-rc.height)*0.44)));else cur.startContainer.parentElement&&cur.startContainer.parentElement.scrollIntoView({block:"center"})}' +
+    'send({type:"findResult",index:fIdx,total:fRanges.length})}' +
+    'window.addEventListener("message",(e)=>{const m=e.data;if(!m||typeof m!=="object"||m.__shelf!==T)return;' +
+    'if(m.type==="theme")applyTheme(m.theme);' +
+    'else if(m.type==="zoom")applyZoom(m.scale);' +
+    'else if(m.type==="font")applyFont(m.font);' +
+    'else if(m.type==="pageStep"){const vh=Math.max(120,window.innerHeight||600);window.scrollBy({top:(m.dir||1)*Math.round(vh*0.88),behavior:"smooth"});queueProgress()}' +
+    'else if(m.type==="scrollTo"){window.scrollTo(0,Math.max(0,m.top||0));queueProgress()}' +
+    'else if(m.type==="find")runFind(m.query,!!m.reverse,!!m.step);' +
+    'else if(m.type==="findClear")clearFind();' +
+    '});' +
+    'document.addEventListener("keydown",(e)=>{' +
+    'if(e.isComposing||e.keyCode===229)return;' +
+    'const mod=e.metaKey||e.ctrlKey;' +
+    'if(mod&&!e.altKey&&e.key.toLowerCase()==="f"){e.preventDefault();send({type:"shortcut",action:"find"});return}' +
+    'if(mod&&!e.altKey&&e.key.toLowerCase()==="g"){e.preventDefault();send({type:"shortcut",action:"findStep",shift:e.shiftKey});return}' +
+    'if(mod&&!e.altKey&&(e.key==="+"||e.key==="="||e.key==="-"||e.key==="0")){e.preventDefault();send({type:"shortcut",action:"zoom",key:e.key});return}' +
+    'if(e.ctrlKey&&!e.metaKey&&!e.altKey&&e.key==="Tab"){e.preventDefault();send({type:"shortcut",action:"tabStep",prev:e.shiftKey});return}' +
+    '},true);' +
+    'const readyInit=()=>{applyTheme(B.theme);if(B.zoom!==1)applyZoom(B.zoom);if(B.font!==100)applyFont(B.font);if(B.scrollTop>0)window.scrollTo(0,B.scrollTop);reportProgress()};' +
+    'if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",readyInit,{once:true});else readyInit();' +
+    'window.addEventListener("load",()=>{if(B.scrollTop>0&&window.scrollY<2)window.scrollTo(0,B.scrollTop);reportProgress()},{once:true});' +
+    '})();<' +
+    '/script>'
+  const cleaned = raw.replace(
+    /<meta\b[^>]*http-equiv\s*=\s*["']?Content-Security-Policy["']?[^>]*>/gi,
+    '',
+  )
+  const inject = csp + findStyle + shim
+  if (/<head\b[^>]*>/i.test(cleaned)) {
+    return cleaned.replace(/<head\b[^>]*>/i, (m) => m + inject)
+  }
+  if (/<html\b[^>]*>/i.test(cleaned)) {
+    return cleaned.replace(/<html\b[^>]*>/i, (m) => m + '<head>' + inject + '</head>')
+  }
+  if (/<!doctype[^>]*>/i.test(cleaned)) {
+    return cleaned.replace(/<!doctype[^>]*>/i, (m) => m + '<head>' + inject + '</head>')
+  }
+  return '<!doctype html><head>' + inject + '</head>' + cleaned
+}
 function htmlReader(b) {
-  const f = document.createElement('iframe'),
-    audio = b.kind === 'audio',
+  let f = document.createElement('iframe')
+  const audio = b.kind === 'audio',
     simple = b.kind === 'html'
   let parked = false,
     outlineAction = null,
-    backStack = []
+    backStack = [],
+    hasScript = false,
+    interactiveMode = false,
+    sandboxToken = '',
+    lastRawHtml = '',
+    sandboxScroll = { top: 0, height: 0, client: 600 },
+    sandboxPrompted = false
   let mat = b.kind === 'material',
     studyRail = false,
     rail = mat,
@@ -215,7 +405,16 @@ function htmlReader(b) {
     w.scrollTo(left, Math.max(0, to || 0))
   }
   function capture() {
-    if (stopped || !d) return
+    if (stopped) return
+    if (interactiveMode) {
+      b.pos = {
+        top: sandboxScroll.top || 0,
+        left: 0,
+        label: b.title || '互动页面',
+      }
+      return
+    }
+    if (!d) return
     b.pos = position()
     if (audio) {
       b.quiz = apiPage().state()
@@ -227,6 +426,20 @@ function htmlReader(b) {
     }
   }
   function point() {
+    if (interactiveMode || !d) {
+      const p = {
+        top: sandboxScroll.top || 0,
+        left: 0,
+        label: b.title || '互动页面',
+      }
+      return {
+        p,
+        quote: p.label,
+        label: '位置笔记',
+        page: null,
+        words: false,
+      }
+    }
     const p = position()
     return {
       p,
@@ -439,7 +652,14 @@ function htmlReader(b) {
     schedule()
   }
   function zoom(scale, x, y, ended = false) {
-    if (!w || stopped) return
+    if (stopped) return
+    if (interactiveMode) {
+      b.zoom = scale
+      postSandbox({ type: 'zoom', scale })
+      schedule()
+      return
+    }
+    if (!w || !d) return
     if (ended && zoomPreview) {
       zoomRequested = scale
       commitZoom()
@@ -616,9 +836,43 @@ function htmlReader(b) {
     if (!settled && d.documentElement.clientWidth !== cw) alignFlow(true)
   }
   let posFrame = 0
+  function updateHtmlProgressUI(scrollY, scrollH, viewH) {
+    const vh = Math.max(120, viewH || 600)
+    const sh = Math.max(vh, scrollH || 0)
+    const maxScroll = Math.max(0, sh - vh)
+    const y = Math.max(0, Math.min(maxScroll, scrollY || 0))
+    const total = Math.max(1, Math.ceil(sh / vh))
+    const cur =
+      maxScroll <= 2
+        ? 1
+        : y >= maxScroll - 2
+          ? total
+          : Math.min(total, Math.floor((y + vh * 0.35) / vh) + 1)
+    const pct =
+      maxScroll <= 2
+        ? 100
+        : Math.min(100, Math.max(0, Math.round((y / maxScroll) * 100)))
+    const pageEl = $('htmlPage'),
+      pctEl = $('htmlPct'),
+      prevBtn = $('htmlPrev'),
+      nextBtn = $('htmlNext')
+    if (pageEl) pageEl.textContent = `第 ${cur} / ${total} 页`
+    if (pctEl) pctEl.textContent = `${pct}%`
+    if (prevBtn) prevBtn.disabled = y <= 2
+    if (nextBtn) nextBtn.disabled = maxScroll <= 2 || y >= maxScroll - 2
+  }
   function syncHtmlProgress() {
     posFrame = 0
-    if (stopped || parked || !w || !d) return
+    if (stopped || parked) return
+    if (interactiveMode) {
+      updateHtmlProgressUI(
+        sandboxScroll.top,
+        sandboxScroll.height,
+        sandboxScroll.client,
+      )
+      return
+    }
+    if (!w || !d) return
     const root = d.documentElement
     const viewH = Math.max(120, w.innerHeight || root?.clientHeight || 600)
     const scrollH = Math.max(
@@ -626,34 +880,19 @@ function htmlReader(b) {
       root?.scrollHeight || 0,
       d.body?.scrollHeight || 0,
     )
-    const maxScroll = Math.max(0, scrollH - viewH)
-    const scrollY = Math.max(0, Math.min(maxScroll, w.scrollY || 0))
-    const total = Math.max(1, Math.ceil(scrollH / viewH))
-    const cur =
-      maxScroll <= 2
-        ? 1
-        : scrollY >= maxScroll - 2
-          ? total
-          : Math.min(total, Math.floor((scrollY + viewH * 0.35) / viewH) + 1)
-    const pct =
-      maxScroll <= 2
-        ? 100
-        : Math.min(100, Math.max(0, Math.round((scrollY / maxScroll) * 100)))
-    const pageEl = $('htmlPage'),
-      pctEl = $('htmlPct'),
-      prevBtn = $('htmlPrev'),
-      nextBtn = $('htmlNext')
-    if (pageEl) pageEl.textContent = `第 ${cur} / ${total} 页`
-    if (pctEl) pctEl.textContent = `${pct}%`
-    if (prevBtn) prevBtn.disabled = scrollY <= 2
-    if (nextBtn) nextBtn.disabled = maxScroll <= 2 || scrollY >= maxScroll - 2
+    updateHtmlProgressUI(w.scrollY || 0, scrollH, viewH)
   }
   function queueHtmlProgress() {
     if (stopped || parked || !w || posFrame) return
     posFrame = w.requestAnimationFrame(syncHtmlProgress)
   }
   function stepHtmlPage(dir) {
-    if (stopped || parked || !w || !d) return
+    if (stopped || parked) return
+    if (interactiveMode) {
+      postSandbox({ type: 'pageStep', dir })
+      return
+    }
+    if (!w || !d) return
     const viewH = Math.max(120, w.innerHeight || d.documentElement?.clientHeight || 600)
     const step = Math.max(120, Math.round(viewH * 0.88))
     w.scrollBy({ top: dir * step, behavior: 'smooth' })
@@ -740,6 +979,11 @@ function htmlReader(b) {
   }
   let fontTag
   function font(initial = false) {
+    if (interactiveMode) {
+      postSandbox({ type: 'font', font: b.font || 100 })
+      return
+    }
+    if (!d || !w) return
     const pos = initial ? null : position()
     const factor = (b.font || 100) / 100
     if (!fontTag) {
@@ -893,6 +1137,7 @@ function htmlReader(b) {
     }
   }
   function editText(id) {
+    if (!d) return
     const el = q('.shelf-textbox[data-shelf="' + CSS.escape(id) + '"]')
     if (!el) return
     const body = el.querySelector('.shelf-textbox-body')
@@ -1575,6 +1820,32 @@ function htmlReader(b) {
     schedule()
   }
   function exportHTML(appendix, css) {
+    if (interactiveMode || !d) {
+      const safe = DOMPurify.sanitize(lastRawHtml || '', {
+        WHOLE_DOCUMENT: true,
+        FORBID_TAGS: [
+          'meta',
+          'base',
+          'iframe',
+          'frame',
+          'object',
+          'embed',
+          'link',
+          'form',
+          'script',
+        ],
+      })
+      const doc = new DOMParser().parseFromString(safe, 'text/html')
+      doc.body.insertAdjacentHTML('beforeend', appendix || '')
+      doc.head.insertAdjacentHTML(
+        'afterbegin',
+        `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none';img-src data:;font-src data:;style-src 'unsafe-inline';base-uri 'none';form-action 'none'">`,
+      )
+      const st = doc.createElement('style')
+      st.textContent = (css || '') + 'body{overflow:visible!important;height:auto!important}.shelf-notebook{break-before:page}'
+      doc.head.append(st)
+      return '<!doctype html>' + doc.documentElement.outerHTML
+    }
     commitZoom()
     const copy = d.documentElement.cloneNode(true)
     copy.classList.remove('shelf-clean', 'shelf-cloze', 'shelf-placing', 'shelf-erasing')
@@ -1807,7 +2078,7 @@ function htmlReader(b) {
       boxDrag.el.remove()
       boxDrag = null
     }
-    w.getSelection()?.removeAllRanges()
+    if (w) w.getSelection()?.removeAllRanges()
     freshSelection = false
   }
   function syncJumpPill() {
@@ -1845,7 +2116,17 @@ function htmlReader(b) {
     syncJumpPill()
     schedule()
   }
-  function jump(n) {
+  async function jump(n) {
+    if (interactiveMode) {
+      if (n.range || n.frame || n.eq || n.inkAnchor) {
+        await switchHtmlMode(false)
+        if (stopped || interactiveMode) return
+        notify('已切至标注模式以定位该条标注')
+      } else {
+        postSandbox({ type: 'scrollTo', top: n.p?.top || 0 })
+        return
+      }
+    }
     rememberPosition()
     if (audio && n.page) {
       const a = apiPage()
@@ -2058,9 +2339,165 @@ function htmlReader(b) {
       }
     }
   }
+  function postSandbox(msg) {
+    if (!interactiveMode || stopped || !f?.contentWindow || !sandboxToken)
+      return
+    try {
+      f.contentWindow.postMessage({ __shelf: sandboxToken, ...msg }, '*')
+    } catch {}
+  }
+  function onSandboxMessage(e) {
+    if (stopped || !interactiveMode || !f || e.source !== f.contentWindow)
+      return
+    const msg = e.data
+    if (!msg || typeof msg !== 'object' || msg.__shelf !== sandboxToken) return
+    if (msg.type === 'storage' && msg.data && typeof msg.data === 'object') {
+      const next = {}
+      let bytes = 2
+      for (const [k, v] of Object.entries(msg.data)) {
+        if (typeof k !== 'string' || typeof v !== 'string') continue
+        const add = k.length * 2 + v.length * 2 + 8
+        if (bytes + add > 524288) break
+        next[k] = v
+        bytes += add
+      }
+      b.sandboxStorage = next
+      schedule()
+    } else if (
+      msg.type === 'download' &&
+      typeof msg.base64 === 'string' &&
+      msg.base64.length <= 36000000
+    ) {
+      const name =
+        (typeof msg.name === 'string' && msg.name.trim().slice(0, 180)) ||
+        '导出文件.txt'
+      api('export', { name, base64: msg.base64 })
+        .then((ok) => {
+          if (ok) notify('已导出 ' + name)
+        })
+        .catch((err) => notify('导出失败 · ' + (err.message || err)))
+    } else if (
+      msg.type === 'clipboard' &&
+      typeof msg.text === 'string' &&
+      msg.text.length <= 262144
+    ) {
+      api('copyText', { text: msg.text })
+        .then(() => notify('已复制到剪贴板'))
+        .catch(() => {
+          if (typeof copyPlainText === 'function')
+            copyPlainText(msg.text)
+              .then(() => notify('已复制到剪贴板'))
+              .catch(() => {})
+        })
+    } else if (msg.type === 'progress') {
+      sandboxScroll = {
+        top: Math.max(0, Number(msg.top) || 0),
+        height: Math.max(0, Number(msg.height) || 0),
+        client: Math.max(120, Number(msg.client) || 600),
+      }
+      b.pos = {
+        top: sandboxScroll.top,
+        left: 0,
+        label: b.title || '互动页面',
+      }
+      updateHtmlProgressUI(
+        sandboxScroll.top,
+        sandboxScroll.height,
+        sandboxScroll.client,
+      )
+    } else if (msg.type === 'findResult') {
+      showHtmlMatch(Number(msg.index) || 0, msg.total)
+    } else if (msg.type === 'shortcut') {
+      if (msg.action === 'find') find()
+      else if (msg.action === 'findStep') findStep(!!msg.shift)
+      else if (msg.action === 'tabStep') stepTab?.(!!msg.prev)
+      else if (msg.action === 'zoom') {
+        if (msg.key === '0') changeZoom(1)
+        else if (msg.key === '+' || msg.key === '=')
+          changeZoom(Math.min(12, Math.round(((b.zoom || 1) + 0.1) * 100) / 100))
+        else if (msg.key === '-')
+          changeZoom(Math.max(0.25, Math.round(((b.zoom || 1) - 0.1) * 100) / 100))
+      }
+    }
+  }
+  function syncModeUI() {
+    if (stopped || parked) return
+    $('reader').classList.toggle('interactive', interactiveMode)
+    const btn = $('htmlMode')
+    if (!btn) return
+    if (!simple || !hasScript) {
+      btn.hidden = true
+      btn.onclick = null
+      btn.setAttribute('aria-pressed', 'false')
+      return
+    }
+    btn.hidden = false
+    btn.setAttribute('aria-pressed', String(interactiveMode))
+    btn.innerHTML = interactiveMode
+      ? `${icon('sparkles')}<span>互动模式</span>`
+      : `${icon('sparkles')}<span>启用互动</span>`
+    btn.title = interactiveMode
+      ? '当前为离线互动模式（点击切回标注模式以划词高亮/遮挡背诵）'
+      : '检测到页面包含交互脚本，点击在离线沙箱中完整运行'
+    btn.onclick = () => switchHtmlMode(!interactiveMode)
+  }
+  async function switchHtmlMode(nextInteractive) {
+    if (stopped || !simple || !hasScript) return
+    if (nextInteractive === interactiveMode) return
+    b.htmlMode = nextInteractive ? 'interactive' : 'static'
+    closeHtmlFind(false)
+    cancelSelection?.(true)
+    setTool?.('select')
+    schedule()
+    await reloadHTML(true)
+  }
   async function init(isReload = false) {
     let html = await api('html', { id: b.id })
     if (stopped) return
+    lastRawHtml = html
+    window.removeEventListener('message', onSandboxMessage)
+    hasScript = simple ? hasExecutableScript(html) : false
+    interactiveMode = hasScript && b.htmlMode === 'interactive'
+    // Always replace the iframe on reload/mode switch so WebKit never carries stale sandbox flags.
+    if (isReload && f.isConnected) {
+      const nf = document.createElement('iframe')
+      f.replaceWith(nf)
+      f = nf
+    }
+    if (interactiveMode) {
+      sandboxToken =
+        typeof crypto?.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : String(Math.random()).slice(2) + Date.now()
+      f.setAttribute('aria-label', b.title)
+      f.sandbox = 'allow-scripts allow-forms allow-modals'
+      window.addEventListener('message', onSandboxMessage)
+      const load = new Promise((r) => (f.onload = r))
+      f.srcdoc = buildInteractiveHTML(html, sandboxToken, b.sandboxStorage, {
+        theme: typeof currentTheme === 'function' ? currentTheme() : 'light',
+        zoom: b.zoom || 1,
+        font: b.font || 100,
+        scrollTop: b.pos?.top || 0,
+      })
+      if (!isReload) {
+        if (warmTab) $('paper').append(f)
+        else $('paper').replaceChildren(f)
+      }
+      await load
+      if (stopped) return
+      w = null
+      d = null
+      $('outline').hidden = true
+      $('outline').onclick = null
+      $('htmlFind').hidden = true
+      $('htmlFindText').value = ''
+      showHtmlMatch(0, null)
+      wireHtmlFind()
+      wireHtmlPager()
+      syncModeUI()
+      if (!parked) api('watchHTML', { id: b.id }).catch(() => {})
+      return
+    }
     if (mat) {
       html = html.replace("a.innerText+' '", "a.textContent+' '")
       html = html.replace(
@@ -2519,10 +2956,11 @@ function htmlReader(b) {
       },
       true,
     )
+    syncModeUI()
     if (!audio && !stopped && !parked)
       api('watchHTML', { id: b.id }).catch(() => {})
   }
-  async function reloadHTML() {
+  async function reloadHTML(modeSwitch = false) {
     if (reloading || stopped || audio) return
     reloading = true
     try {
@@ -2530,6 +2968,12 @@ function htmlReader(b) {
       const wasClean = !!d?.documentElement?.classList.contains('shelf-clean')
       const curTool = tool
       if (d) b.pos = position()
+      else if (interactiveMode)
+        b.pos = {
+          top: sandboxScroll.top || 0,
+          left: 0,
+          label: b.title || '互动页面',
+        }
       clearHtmlHighlights()
       if (posFrame && w) {
         w.cancelAnimationFrame(posFrame)
@@ -2572,23 +3016,33 @@ function htmlReader(b) {
       rail = mat
       await init(true)
       if (stopped) return
-      if (wasCloze) d.documentElement.classList.add('shelf-cloze')
-      if (wasClean) d.documentElement.classList.add('shelf-clean')
-      d?.documentElement.classList.toggle('shelf-erasing', curTool === 'erase')
-      d?.documentElement.classList.toggle(
-        'shelf-placing',
-        curTool === 'box' ||
-          curTool === 'textbox' ||
-          curTool.startsWith('symbol-') ||
-          curTool === 'ink',
-      )
+      if (!interactiveMode && d) {
+        if (wasCloze) d.documentElement.classList.add('shelf-cloze')
+        if (wasClean) d.documentElement.classList.add('shelf-clean')
+        d.documentElement.classList.toggle('shelf-erasing', curTool === 'erase')
+        d.documentElement.classList.toggle(
+          'shelf-placing',
+          curTool === 'box' ||
+            curTool === 'textbox' ||
+            curTool.startsWith('symbol-') ||
+            curTool === 'ink',
+        )
+      }
       if (!$('notes').hidden) panel(true)
-      const lost = unanchored.size
-      notify(
-        lost
-          ? `原文件已更新并自动刷新（${lost} 条标注原文有改动，可在侧栏点「重绑」）`
-          : '检测到原文件已更新，已自动刷新',
-      )
+      if (modeSwitch) {
+        notify(
+          interactiveMode
+            ? '已切换至离线互动模式（进度与导出已自动适配）'
+            : '已切换至标注模式（可划词高亮、记笔记与遮挡背诵）',
+        )
+      } else {
+        const lost = unanchored.size
+        notify(
+          lost
+            ? `原文件已更新并自动刷新（${lost} 条标注原文有改动，可在侧栏点「重绑」）`
+            : '检测到原文件已更新，已自动刷新',
+        )
+      }
     } finally {
       reloading = false
     }
@@ -2722,6 +3176,11 @@ function htmlReader(b) {
     findQuery = ''
     findRanges = []
     findIndex = -1
+    if (interactiveMode) {
+      postSandbox({ type: 'findClear' })
+      showHtmlMatch(0, null)
+      return
+    }
     w?.CSS?.highlights?.delete('shelf-find')
     w?.CSS?.highlights?.delete('shelf-find-active')
     showHtmlMatch(0, null)
@@ -2730,15 +3189,21 @@ function htmlReader(b) {
     clearHtmlHighlights()
     if ($('htmlFind')) $('htmlFind').hidden = true
     if ($('htmlFindText')) $('htmlFindText').value = ''
-    if (returnFocus) w?.focus?.()
+    if (returnFocus) (w || f)?.focus?.()
   }
   function runHtmlFind(reverse = false, step = false) {
-    if (stopped || parked || !d) return
+    if (stopped || parked) return
     const query = $('htmlFindText')?.value.trim() || ''
     if (!query) {
       clearHtmlHighlights()
       return
     }
+    if (interactiveMode) {
+      findQuery = query
+      postSandbox({ type: 'find', query, reverse, step })
+      return
+    }
+    if (!d) return
     const stale =
       findRanges.length > 0 && !findRanges[0].startContainer?.isConnected
     if (query !== findQuery || stale) {
@@ -2825,21 +3290,33 @@ function htmlReader(b) {
     init,
     reloadHTML,
     plainText() {
-      return d?.body
-        ? texts(d.body)
-            .map((n) => n.data)
-            .join('')
-            .trim()
-        : ''
+      if (d?.body) {
+        return texts(d.body)
+          .map((n) => n.data)
+          .join('')
+          .trim()
+      }
+      if (lastRawHtml) {
+        const parsed = new DOMParser().parseFromString(lastRawHtml, 'text/html')
+        parsed
+          .querySelectorAll('script,style,noscript')
+          .forEach((el) => el.remove())
+        return (parsed.body?.textContent || '').replace(/\s+/g, ' ').trim()
+      }
+      return ''
     },
     find,
     findStep,
     clearFind: () => closeHtmlFind(false),
     focus() {
-      w?.focus?.()
+      ;(w || f)?.focus?.()
     },
     exportHTML,
     setTheme(t) {
+      if (interactiveMode) {
+        postSandbox({ type: 'theme', theme: t || 'light' })
+        return
+      }
       if (d?.documentElement) d.documentElement.dataset.shelfTheme = t || 'light'
     },
     cloze(on, c) {
@@ -2855,7 +3332,7 @@ function htmlReader(b) {
         )
     },
     setClozeColor(c) {
-      if (!Number.isInteger(c)) return
+      if (!Number.isInteger(c) || !d) return
       clozeColor = c
       syncClozeMarks()
     },
@@ -2866,7 +3343,7 @@ function htmlReader(b) {
       )
     },
     hasCloze() {
-      return !!q('[data-cloze-mark],[data-cloze]')
+      return d ? !!q('[data-cloze-mark],[data-cloze]') : false
     },
     flushSelection() {
       if (stopped || parked || !w || !d) return
@@ -2874,11 +3351,13 @@ function htmlReader(b) {
       if (s && s.rangeCount && !s.isCollapsed) selection({ button: 0 })
     },
     conceal(hidden) {
+      if (!d?.documentElement) return
       d.documentElement.classList.toggle('shelf-clean', hidden)
       alignInk()
     },
     sync: commitZoom,
     frameAt(n) {
+      if (!d || !w) return null
       const root = lookup(n.range?.root || n.eq) || anchor() || d.body
       const r = w.getSelection()?.rangeCount
         ? w.getSelection().getRangeAt(0).getBoundingClientRect()
@@ -2925,6 +3404,7 @@ function htmlReader(b) {
     paint,
     editText,
     selectSymbol(id) {
+      if (!d) return
       for (const el of all('.shelf-symbol.selected'))
         el.classList.remove('selected')
       if (id)
@@ -2935,6 +3415,7 @@ function htmlReader(b) {
     inkDelta,
     inkOffset,
     order(n) {
+      if (!d || !w) return null
       const el =
         lookup(n.range?.root || n.frame?.root || n.eq) ||
         d.getElementById(n.p?.key)
@@ -2958,12 +3439,22 @@ function htmlReader(b) {
       }
       parked = true
       f.hidden = true
+      $('reader').classList.remove('interactive')
+      if ($('htmlMode')) {
+        $('htmlMode').hidden = true
+        $('htmlMode').onclick = null
+      }
     },
     resume() {
       parked = false
       f.hidden = false
       if (!audio) api('watchHTML', { id: b.id }).catch(() => {})
       wireHtmlFind()
+      syncModeUI()
+      if (interactiveMode) {
+        wireHtmlPager()
+        return
+      }
       if (mat) alignColumn()
       else alignFlow()
       trimPage()
@@ -2981,6 +3472,7 @@ function htmlReader(b) {
     point,
     unanchored,
     resize() {
+      if (interactiveMode) return
       if (!d) return
       const p = position()
       w.requestAnimationFrame(() => {
@@ -2989,6 +3481,12 @@ function htmlReader(b) {
       })
     },
     stop() {
+      window.removeEventListener('message', onSandboxMessage)
+      $('reader').classList.remove('interactive')
+      if ($('htmlMode')) {
+        $('htmlMode').hidden = true
+        $('htmlMode').onclick = null
+      }
       if (!audio) api('watchHTML', { id: '' }).catch(() => {})
       if (boxDrag) {
         boxDrag.el.remove()
