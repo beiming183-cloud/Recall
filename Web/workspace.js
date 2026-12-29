@@ -798,13 +798,64 @@ function noteHTML(marks, title) {
     .join('')}</section>`
 }
 const notebookCSS = `.shelf-notebook{font:16px/1.75 -apple-system,'PingFang SC',sans-serif;color:#182330;max-width:780px;margin:36px auto;padding:0 24px;overflow-wrap:anywhere}.shelf-notebook h1{font:600 27px/1.5 -apple-system,sans-serif}.shelf-notebook h3{font:600 16px/1.5 -apple-system,sans-serif;margin:0 0 6px}.shelf-notebook article{padding:18px 0;border-top:1px solid #bbb;break-inside:avoid}.shelf-notebook p{margin:5px 0;white-space:pre-wrap}.shelf-notebook .tags{font-size:13px;color:#0071e3}.shelf-notebook .shelf-note-shot{margin:8px 0}.shelf-notebook .shelf-note-shot img{max-width:100%;max-height:340px;height:auto;border-radius:6px;border:1px solid #d5d9e0;display:block}.shelf-notebook math.shelf-math-block{display:block;margin:8px 0;overflow-x:auto}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}`
-function exportPayload(marks, b, format, mode) {
+function exportPayload(marks, b, format, mode, extra = {}) {
   const full = mode === 'document' && b
   const title = full ? b.title + ' · 批注版' : (b?.title || '复习') + '笔记'
   const appendix = marks.length
     ? noteHTML(marks, full ? '笔记与标注' : title)
     : ''
   const name = title.replace(/[\\/:]/g, '-') + '.' + format
+  if (format === 'json') {
+    const countOf = (lv) => marks.filter((n) => (n.mastery || '') === lv).length
+    const shotsDir = extra.paths?.shotsDir || ''
+    const pack = {
+      schema: 'recall-ai-pack/v1',
+      exportedAt: new Date().toISOString(),
+      ...(extra.paths ? { paths: extra.paths } : {}),
+      document: b
+        ? {
+            id: b.id,
+            title: b.title,
+            kind: b.kind,
+            course: b.course || '',
+            tags: b.tags || [],
+            fileHash: b.fileHash || b.id,
+            updatedAt: b.updatedAt ? new Date(b.updatedAt).toISOString() : null,
+          }
+        : null,
+      summary: {
+        total: marks.length,
+        hard: countOf('hard'),
+        fuzzy: countOf('fuzzy'),
+        ok: countOf('ok'),
+        unmarked: countOf(''),
+      },
+      ...(full && extra.documentText ? { documentText: extra.documentText } : {}),
+      notes: marks.map((n) => ({
+        id: n.id,
+        doc: n.doc,
+        docTitle: docFor(n.doc)?.title || '',
+        label: n.label || '',
+        page: n.num || null,
+        style: n.style || 'highlight',
+        color: inkNames[n.color || 0] || '',
+        mastery: n.mastery || '',
+        quote: n.quote || '',
+        prefix: n.range?.prefix || '',
+        suffix: n.range?.suffix || '',
+        text: n.text || '',
+        tags: n.tags || [],
+        image: n.image || '',
+        ...(shotsDir && n.image ? { imagePath: shotsDir + '/' + n.image } : {}),
+        time: n.time ? new Date(n.time).toISOString() : null,
+      })),
+    }
+    return {
+      name: ((b ? b.title : '复习') + ' · AI数据包').replace(/[\\/:]/g, '-') + '.json',
+      format: 'json',
+      text: JSON.stringify(pack, null, 2),
+    }
+  }
   if (format === 'md')
     return {
       name,
@@ -831,33 +882,132 @@ function exportPayload(marks, b, format, mode) {
     includeNotes: !!marks.length,
   }
 }
+async function copyPlainText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {}
+  const ta = document.createElement('textarea')
+  ta.value = text
+  ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0'
+  ;($('modal').open ? $('modal') : document.body).append(ta)
+  ta.select()
+  const ok = document.execCommand?.('copy')
+  ta.remove()
+  return !!ok
+}
 async function exportDialog(marks, b) {
   const audio = b?.kind === 'audio'
+  const canReplace = b && b.id !== db.builtins?.audio
+  const aiBox = b
+    ? `<div class="aiQuickBox"><div class="aiQuickHead"><strong>${icon('sparkles')}AI 协作与原文件</strong><span>每份文件已在 Notes 目录自动同步最新 JSON 笔记</span></div><div class="aiQuickBtns"><button type="button" class="replaceBook" data-ai="prompt">${icon('sparkles')}复制 AI 协作指令</button><button type="button" class="replaceBook" data-ai="reveal">${icon('folder')}定位原文件</button>${canReplace ? `<button type="button" class="replaceBook" data-ai="replace">${icon('folder-open')}替换文件（保留笔记）</button>` : ''}</div></div>`
+    : ''
   const task = dialog(
-    '导出',
-    `<label>内容<select id="scope">${b ? `<option value="document">${audio ? '当前听力练习' : '教材正文'}与批注</option>` : ''}${marks.length ? `<option value="notes">仅笔记与标注（${marks.length} 条）</option>` : ''}</select></label><label>格式<select id="format"><option value="pdf">PDF</option><option value="html">HTML</option><option value="md">Markdown 笔记</option></select></label><p class="helper" id="explain"></p>`,
+    '导出与 AI 协作',
+    `${aiBox}<label>内容<select id="scope">${b ? `<option value="document">${audio ? '当前听力练习' : '教材正文'}与批注</option>` : ''}${marks.length ? `<option value="notes">仅笔记与标注（${marks.length} 条）</option>` : ''}</select></label><label>格式<select id="format"><option value="pdf">PDF</option><option value="html">HTML</option><option value="md">Markdown 笔记</option><option value="json">AI 数据包（JSON）</option></select></label><p class="helper" id="explain"></p>`,
     '选择保存位置',
   )
+  let handled = false
+  if (b) {
+    const promptBtn = $('fields').querySelector('[data-ai="prompt"]')
+    const revealBtn = $('fields').querySelector('[data-ai="reveal"]')
+    const replaceBtn = $('fields').querySelector('[data-ai="replace"]')
+    if (promptBtn) {
+      promptBtn.onclick = async () => {
+        try {
+          await window.flushShelf?.(true)
+          const paths = await api('docPaths', { id: b.id })
+          const hard = marks.filter((n) => n.mastery === 'hard').length
+          const fuzzy = marks.filter((n) => n.mastery === 'fuzzy').length
+          const guide =
+            b.kind === 'pdf'
+              ? '梳理难点、讲解题目或生成复习卡片。'
+              : '修改或优化这份 HTML（可直接原地编辑该 HTML 文件，阅读器会自动热重载；尽量保持已高亮句子的措辞稳定以保留标注位置，新增知识点可加 data-cloze="1" 属性用于遮挡背诵）。'
+          const prompt = [
+            `我用「Recall」在读《${b.title}》：`,
+            `- 原文件：${paths.source}`,
+            `- 自动同步的笔记数据（JSON）：${paths.notes}`,
+            `- 笔记截图目录：${paths.shotsDir}`,
+            `- 当前笔记：共 ${marks.length} 条（不会 ${hard} / 模糊 ${fuzzy}）`,
+            '',
+            `请先读取上述笔记 JSON 与原文件，再帮我${guide}`,
+          ].join('\n')
+          await copyPlainText(prompt)
+          notify('已复制 AI 协作指令（含真实文件路径与最新笔记 JSON）')
+        } catch (e) {
+          notify('复制失败 · ' + (e.message || e))
+        }
+      }
+    }
+    if (revealBtn) {
+      revealBtn.onclick = async () => {
+        try {
+          await api('revealFile', { id: b.id })
+          notify('已在访达中定位原文件')
+        } catch (e) {
+          notify('未能定位原文件 · ' + (e.message || e))
+        }
+      }
+    }
+    if (replaceBtn) {
+      replaceBtn.onclick = async () => {
+        try {
+          const res = await api('replaceFile', { id: b.id, kind: b.kind })
+          if (!res) return
+          b.fileHash = res.fileHash
+          b.updatedAt = res.updatedAt || Date.now()
+          if (res.kind) b.kind = res.kind
+          handled = true
+          $('modal').close()
+          await save()
+          if (b.kind !== 'pdf' && ctx?.reloadHTML) await ctx.reloadHTML()
+          else if (book === b && ctx) {
+            await ctx.stop()
+            ctx = null
+            book = null
+            await start(b)
+          }
+          notify(`已更新《${b.title}》，${marks.length} 条笔记已保留`)
+        } catch (e) {
+          notify('替换失败 · ' + (e.message || e))
+        }
+      }
+    }
+  }
   const render = () => {
     const full = $('scope').value === 'document'
-    $('format').lastElementChild.disabled = full
+    const mdOpt = $('format').querySelector('option[value="md"]')
+    if (mdOpt) mdOpt.disabled = full
     if (full && $('format').value === 'md') $('format').value = 'pdf'
-    $('explain').textContent = !full
-      ? '包含摘录、截图、公式、标签和笔记文字。'
-      : b.kind === 'pdf'
-        ? $('format').value === 'html'
-          ? '单文件内嵌带标注 PDF，另附笔记清单。'
-          : '保留 PDF 原页面和标注，笔记清单附在末尾。'
-        : audio
-          ? '导出本组静态题目与本书笔记，不包含音频和判题脚本。'
-          : '导出静态正文和笔记，解答展开，保留高亮与文本框。'
+    $('explain').textContent =
+      $('format').value === 'json'
+        ? '结构化 JSON（含文档路径、摘录上下文、批注、截图路径与掌握度），适合直接交给 AI 分析或改写。'
+        : !full
+          ? '包含摘录、截图、公式、标签和笔记文字。'
+          : b.kind === 'pdf'
+            ? $('format').value === 'html'
+              ? '单文件内嵌带标注 PDF，另附笔记清单。'
+              : '保留 PDF 原页面和标注，笔记清单附在末尾。'
+            : audio
+              ? '导出本组静态题目与本书笔记，不包含音频和判题脚本。'
+              : '导出静态正文和笔记，解答展开，保留高亮与文本框。'
   }
   $('scope').onchange = $('format').onchange = render
   render()
-  if (!(await task)) return
+  if (!(await task) || handled) return
   try {
     await ensureShots(marks)
-    const payload = exportPayload(marks, b, $('format').value, $('scope').value)
+    const fmt = $('format').value,
+      scope = $('scope').value
+    const extra = {}
+    if (fmt === 'json') {
+      if (b) extra.paths = await api('docPaths', { id: b.id }).catch(() => null)
+      if (scope === 'document' && b && b.kind !== 'pdf')
+        extra.documentText = ctx?.plainText?.() || ''
+    }
+    const payload = exportPayload(marks, b, fmt, scope, extra)
     if (await api('publish', payload)) notify('已导出 ' + payload.name)
   } catch (e) {
     notify('导出失败，' + (e.message || e))

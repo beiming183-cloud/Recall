@@ -1,4 +1,135 @@
 'use strict'
+const QUOTE_NORM_MAP = {
+  '，': ',',
+  '。': '.',
+  '、': ',',
+  '；': ';',
+  '：': ':',
+  '？': '?',
+  '！': '!',
+  '（': '(',
+  '）': ')',
+  '【': '[',
+  '】': ']',
+  '《': '<',
+  '》': '>',
+  '“': '"',
+  '”': '"',
+  '‘': "'",
+  '’': "'",
+  '—': '-',
+  '–': '-',
+  '－': '-',
+  '·': '.',
+}
+function normalizeQuoteText(s) {
+  let out = ''
+  const map = []
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (/\s/.test(ch)) continue
+    const code = ch.charCodeAt(0)
+    const mapped =
+      QUOTE_NORM_MAP[ch] ||
+      (code >= 0xff01 && code <= 0xff5e
+        ? String.fromCharCode(code - 0xfee0)
+        : ch)
+    out += mapped.toLowerCase()
+    map.push(i)
+  }
+  return { text: out, map }
+}
+function scoreQuoteContext(txt, pos, len, pre, suf) {
+  let score = 0
+  if (pre) {
+    const before = txt.slice(Math.max(0, pos - pre.length), pos)
+    for (let i = 1; i <= Math.min(pre.length, before.length); i++) {
+      if (pre[pre.length - i] === before[before.length - i]) score++
+      else break
+    }
+  }
+  if (suf) {
+    const after = txt.slice(pos + len, pos + len + suf.length)
+    for (let i = 0; i < Math.min(suf.length, after.length); i++) {
+      if (suf[i] === after[i]) score++
+      else break
+    }
+  }
+  return score
+}
+function locateQuote(txt, r) {
+  if (!r?.raw) return null
+  const len = r.raw.length
+  if (r.start >= 0 && txt.slice(r.start, r.start + len) === r.raw)
+    return { start: r.start, end: r.start + len }
+  const pre = r.prefix || '',
+    suf = r.suffix || ''
+  const pickHit = (hay, needle, pCtx, sCtx) => {
+    const hits = []
+    let pos = hay.indexOf(needle)
+    while (pos >= 0 && hits.length < 50) {
+      hits.push(pos)
+      pos = hay.indexOf(needle, pos + 1)
+    }
+    if (!hits.length) return -1
+    if (hits.length === 1) return hits[0]
+    if (!pCtx && !sCtx) return -1
+    let best = -1,
+      bestScore = 0
+    for (const h of hits) {
+      const score = scoreQuoteContext(hay, h, needle.length, pCtx, sCtx)
+      if (score > bestScore) {
+        bestScore = score
+        best = h
+      }
+    }
+    return bestScore > 0 ? best : -1
+  }
+  const exact = pickHit(txt, r.raw, pre, suf)
+  if (exact >= 0) return { start: exact, end: exact + len }
+  const normRaw = normalizeQuoteText(r.raw).text
+  if (!normRaw) return null
+  const normDoc = normalizeQuoteText(txt)
+  const normPre = normalizeQuoteText(pre).text
+  const normSuf = normalizeQuoteText(suf).text
+  if (normRaw.length >= 2) {
+    const normPos = pickHit(normDoc.text, normRaw, normPre, normSuf)
+    if (normPos >= 0 && (normRaw.length >= 4 || normPre || normSuf))
+      return {
+        start: normDoc.map[normPos],
+        end: normDoc.map[normPos + normRaw.length - 1] + 1,
+      }
+  }
+  if (normPre.length >= 4 && normSuf.length >= 4) {
+    const pTail = normPre.slice(-Math.min(8, normPre.length))
+    const sHead = normSuf.slice(0, Math.min(8, normSuf.length))
+    const minGap = Math.max(1, Math.floor(normRaw.length * 0.25))
+    const maxGap = Math.max(Math.ceil(normRaw.length * 2.5) + 30, 80)
+    let bestPair = null,
+      bestDiff = Infinity,
+      pPos = normDoc.text.indexOf(pTail),
+      tries = 0
+    while (pPos >= 0 && tries < 20) {
+      tries++
+      const innerStart = pPos + pTail.length
+      const sPos = normDoc.text.indexOf(sHead, innerStart + minGap)
+      if (sPos >= 0 && sPos - innerStart <= maxGap) {
+        const diff = Math.abs(sPos - innerStart - normRaw.length)
+        if (diff < bestDiff) {
+          bestDiff = diff
+          bestPair = [innerStart, sPos]
+        }
+      }
+      pPos = normDoc.text.indexOf(pTail, pPos + 1)
+    }
+    if (bestPair) {
+      const start = normDoc.map[bestPair[0]],
+        end = normDoc.map[bestPair[1] - 1] + 1
+      if (end > start) return { start, end }
+    }
+  }
+  return null
+}
 function htmlReader(b) {
   const f = document.createElement('iframe'),
     audio = b.kind === 'audio',
@@ -173,13 +304,22 @@ function htmlReader(b) {
       offset += n.length
     }
     if (start < 0 || end <= start) return null
-    const raw = nodes
-      .map((n) => n.data)
-      .join('')
-      .slice(start, end)
+    const full = nodes.map((n) => n.data).join('')
+    const raw = full.slice(start, end)
     if (!raw.trim()) return null
-    return { root: key(root), start, end, raw }
+    const prefix = full.slice(Math.max(0, start - 24), start)
+    const suffix = full.slice(end, Math.min(full.length, end + 24))
+    return {
+      root: key(root),
+      start,
+      end,
+      raw,
+      ...(prefix ? { prefix } : {}),
+      ...(suffix ? { suffix } : {}),
+    }
   }
+  const unanchored = new Set()
+  let reloading = false
   let skipClick = false
   let pointerInFrame = false
   function selection(e) {
@@ -1574,7 +1714,10 @@ function htmlReader(b) {
       for (const m of all('mark[data-shelf].shelf-revealed'))
         if (m.dataset.shelf) revealedIds.add(m.dataset.shelf)
     // Keep unaffected nodes and selections intact, including after a quiz redraw.
-    if (!added) anchoredPaths.clear()
+    if (!added) {
+      anchoredPaths.clear()
+      unanchored.clear()
+    }
     if (!added)
       for (const frame of all('.shelf-textbox,.shelf-symbol,.shelf-ink-layer'))
         frame.remove()
@@ -1617,17 +1760,27 @@ function htmlReader(b) {
           el.dataset.shelf = n.id
         }
       }
-      const r = n.range,
-        root = lookup(r?.root)
-      if (!root) continue
-      const nodes = texts(root),
-        txt = nodes.map((node) => node.data).join('')
-      let start = r.start
-      if (txt.slice(start, r.end) !== r.raw) {
-        start = txt.indexOf(r.raw)
-        if (start < 0 || start !== txt.lastIndexOf(r.raw)) continue
+      const r = n.range
+      if (!r?.raw) continue
+      let nodes = null,
+        hit = null
+      const root = lookup(r.root)
+      if (root) {
+        nodes = texts(root)
+        const txt = nodes.map((node) => node.data).join('')
+        hit = locateQuote(txt, r)
       }
-      const end = start + r.raw.length
+      if (!hit && d.body) {
+        nodes = texts(d.body)
+        const docTxt = nodes.map((node) => node.data).join('')
+        hit = locateQuote(docTxt, r)
+      }
+      if (!hit || !nodes) {
+        unanchored.add(n.id)
+        continue
+      }
+      unanchored.delete(n.id)
+      const { start, end } = hit
       let at = 0
       for (const node of nodes) {
         const left = Math.max(0, start - at),
@@ -1905,7 +2058,7 @@ function htmlReader(b) {
       }
     }
   }
-  async function init() {
+  async function init(isReload = false) {
     let html = await api('html', { id: b.id })
     if (stopped) return
     if (mat) {
@@ -1964,8 +2117,10 @@ function htmlReader(b) {
     }
     const load = new Promise((r) => (f.onload = r))
     f.srcdoc = html
-    if (warmTab) $('paper').append(f)
-    else $('paper').replaceChildren(f)
+    if (!isReload) {
+      if (warmTab) $('paper').append(f)
+      else $('paper').replaceChildren(f)
+    }
     await load
     if (stopped) return
     w = f.contentWindow
@@ -2364,6 +2519,79 @@ function htmlReader(b) {
       },
       true,
     )
+    if (!audio && !stopped && !parked)
+      api('watchHTML', { id: b.id }).catch(() => {})
+  }
+  async function reloadHTML() {
+    if (reloading || stopped || audio) return
+    reloading = true
+    try {
+      const wasCloze = !!d?.documentElement?.classList.contains('shelf-cloze')
+      const wasClean = !!d?.documentElement?.classList.contains('shelf-clean')
+      const curTool = tool
+      if (d) b.pos = position()
+      clearHtmlHighlights()
+      if (posFrame && w) {
+        w.cancelAnimationFrame(posFrame)
+        posFrame = 0
+      }
+      clearTimeout(settleZoom)
+      if (zoomFrame) cancelAnimationFrame(zoomFrame)
+      if (f._onOutsideMouseUp) {
+        window.removeEventListener('mouseup', f._onOutsideMouseUp)
+        f._onOutsideMouseUp = null
+      }
+      if (narrow) {
+        narrow.onchange = null
+        narrow = null
+      }
+      sidebar = null
+      dismissSidebar = null
+      temporaryOpen = false
+      fontTag = null
+      pageSize?.disconnect()
+      pageSize = null
+      inkResize?.disconnect()
+      inkResize = null
+      observer?.disconnect()
+      observer = null
+      clearTimeout(redraw)
+      clearTimeout(inkFallback)
+      if (inkLayoutFrame && w) {
+        w.cancelAnimationFrame(inkLayoutFrame)
+        inkLayoutFrame = 0
+      }
+      anchoredPaths.clear()
+      unanchored.clear()
+      boxDrag = null
+      inkDrawing = null
+      pointerInFrame = false
+      mat = b.kind === 'material'
+      course = null
+      studyRail = false
+      rail = mat
+      await init(true)
+      if (stopped) return
+      if (wasCloze) d.documentElement.classList.add('shelf-cloze')
+      if (wasClean) d.documentElement.classList.add('shelf-clean')
+      d?.documentElement.classList.toggle('shelf-erasing', curTool === 'erase')
+      d?.documentElement.classList.toggle(
+        'shelf-placing',
+        curTool === 'box' ||
+          curTool === 'textbox' ||
+          curTool.startsWith('symbol-') ||
+          curTool === 'ink',
+      )
+      if (!$('notes').hidden) panel(true)
+      const lost = unanchored.size
+      notify(
+        lost
+          ? `原文件已更新并自动刷新（${lost} 条标注原文有改动，可在侧栏点「重绑」）`
+          : '检测到原文件已更新，已自动刷新',
+      )
+    } finally {
+      reloading = false
+    }
   }
   let findQuery = '',
     findRanges = [],
@@ -2595,6 +2823,15 @@ function htmlReader(b) {
   }
   return {
     init,
+    reloadHTML,
+    plainText() {
+      return d?.body
+        ? texts(d.body)
+            .map((n) => n.data)
+            .join('')
+            .trim()
+        : ''
+    },
     find,
     findStep,
     clearFind: () => closeHtmlFind(false),
@@ -2714,6 +2951,7 @@ function htmlReader(b) {
     goBack,
     park() {
       closeHtmlFind(false)
+      if (!audio) api('watchHTML', { id: '' }).catch(() => {})
       if (posFrame && w) {
         w.cancelAnimationFrame(posFrame)
         posFrame = 0
@@ -2724,6 +2962,7 @@ function htmlReader(b) {
     resume() {
       parked = false
       f.hidden = false
+      if (!audio) api('watchHTML', { id: b.id }).catch(() => {})
       wireHtmlFind()
       if (mat) alignColumn()
       else alignFlow()
@@ -2740,6 +2979,7 @@ function htmlReader(b) {
     clear,
     capture,
     point,
+    unanchored,
     resize() {
       if (!d) return
       const p = position()
@@ -2749,6 +2989,7 @@ function htmlReader(b) {
       })
     },
     stop() {
+      if (!audio) api('watchHTML', { id: '' }).catch(() => {})
       if (boxDrag) {
         boxDrag.el.remove()
         boxDrag = null

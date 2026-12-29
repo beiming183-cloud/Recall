@@ -300,7 +300,9 @@ function home() {
       html +=
         '<div class="grid ' +
         (db.list ? 'compact' : '') +
-        '">' +
+        '"' +
+        (db.list ? ` style="--list-cols:${listGridTemplate()}"` : '') +
+        '>' +
         (db.list ? listHeaderUI() : '') +
         sorted.map((b) => renderBook(b, titleCounts)).join('') +
         '</div>'
@@ -483,7 +485,10 @@ function renderNotes(force = false) {
       const bodyHTML = ink
         ? inkSample(group)
         : `${hideQuote ? '' : `<q style="background:${n.style === 'highlight' ? palette[n.color || 0] : 'transparent'}">${esc(n.symbol ? n.p?.label || n.label || '原文位置' : n.quote)}</q>`}${shotThumbHTML(n)}`
-      return `<div class="note ${tall ? 'tallNote ' : ''}${group.some((row) => row.n.id === state.active) ? 'currentNote' : ''}" style="top:${tops[k]}px;height:${h}px"><div class="split"><span>${esc(title)}${n.num && title !== '第 ' + n.num + ' 页' ? ' · 第 ' + Number(n.num) + ' 页' : ''}</span>${ink ? '' : masteryBtnHTML(n)}<button data-note="${n.id}" title="编辑笔记">${icon('pencil')}</button></div><button class="jump" data-jump="${n.id}" title="${esc(text || n.quote)}">${bodyHTML}${text ? `<p class="noteBody">${noteTextHTML(text)}</p>` : ''}</button></div>`
+      const unanchoredBadge = ctx?.unanchored?.has(n.id)
+        ? `<span class="unanchoredTag" title="原文已被修改或删除，笔记内容仍完整保留">原文已变更</span>${book?.kind !== 'pdf' && n.range ? `<button type="button" class="rebindBtn" data-rebind="${n.id}" title="在正文重新划选文字以恢复高亮定位">重绑</button>` : ''}`
+        : ''
+      return `<div class="note ${tall ? 'tallNote ' : ''}${group.some((row) => row.n.id === state.active) ? 'currentNote' : ''}" style="top:${tops[k]}px;height:${h}px"><div class="split"><span>${esc(title)}${n.num && title !== '第 ' + n.num + ' 页' ? ' · 第 ' + Number(n.num) + ' 页' : ''}</span>${unanchoredBadge}${ink ? '' : masteryBtnHTML(n)}<button data-note="${n.id}" title="编辑笔记">${icon('pencil')}</button></div><button class="jump" data-jump="${n.id}" title="${esc(text || n.quote)}">${bodyHTML}${text ? `<p class="noteBody">${noteTextHTML(text)}</p>` : ''}</button></div>`
     })
     .join('')
 }
@@ -767,6 +772,16 @@ document.addEventListener('click', async (e) => {
     const next = +el.dataset.homeColor
     homeColor = homeColor === next ? -1 : next
     home()
+    return
+  }
+  if (el.dataset.rebind) {
+    e.stopPropagation()
+    const n = db.notes.find((x) => x.id === el.dataset.rebind)
+    if (!n) return
+    rebindTargetID = n.id
+    cancelSelection(true)
+    setTool('select')
+    notify('请在正文中划选新位置以重新绑定该笔记（按 Esc 取消）')
     return
   }
   if (el.dataset.mastery) {
@@ -1058,6 +1073,7 @@ function releaseWarmTab() {
 }
 async function switchTab(target) {
   if (!ctx?.ready || !target || book === target) return
+  rebindTargetID = null
   if (cleanPage) showCleanPage(false)
   if (clozePage) showClozePage(false)
   cancelSelection(true)
@@ -1076,6 +1092,7 @@ async function switchTab(target) {
   await start(target, null, returning)
 }
 $('back').onclick = async () => {
+  rebindTargetID = null
   if (cleanPage) showCleanPage(false)
   if (clozePage) showClozePage(false)
   if (!(await window.flushShelf())) return
@@ -1096,7 +1113,32 @@ $('back').onclick = async () => {
     shelfButtons().find(b => b.dataset.open === previousId)?.focus()
   schedule()
 }
+let rebindTargetID = null
+function cancelRebind(silent = false) {
+  if (!rebindTargetID) return false
+  rebindTargetID = null
+  if (!silent) notify('已取消重新绑定')
+  return true
+}
 function offer(data, rect) {
+  if (rebindTargetID && data.range) {
+    const target = db.notes.find(
+      (x) => x.id === rebindTargetID && x.doc === book?.id,
+    )
+    rebindTargetID = null
+    if (target) {
+      checkpoint(book.id, target.id)
+      target.range = data.range
+      target.quote = data.quote
+      if (data.label) target.label = data.label
+      if (data.p) target.p = data.p
+      target.time = Date.now()
+      cancelSelection(true)
+      refresh()
+      notify('已重新绑定高亮位置，原笔记内容已保留')
+      return
+    }
+  }
   if (cleanPage) showCleanPage(false, { keepSelection: true })
   pending = {
     ...data,

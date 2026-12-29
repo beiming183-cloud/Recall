@@ -37,12 +37,22 @@ v.fit("page");v.go(to:p);v.layoutDocumentView()
 v.render([["id":"thick","style":"ink","num":1,"color":4,"width":10,"alpha":0.4,"stroke":[["x":100,"y":300],["x":240,"y":300]]]])
 let thickInk=v.regions[0].1
 check(thickInk.border?.lineWidth==10 && abs(thickInk.color.alphaComponent-0.4)<0.05,"ink keeps width=10 and alpha=0.4, got \(String(describing: thickInk.border?.lineWidth)) \(thickInk.color.alphaComponent)")
-// Option box selection persists boxLayer until cleared
+// Option box selection persists boxLayer above scrollView and tracks zoom until cleared
+v.cacheDisplay(in:v.bounds,to:v.bitmapImageRepForCachingDisplay(in:v.bounds)!)
 let boxStart=v.convert(CGPoint(x:120,y:400),from:p)
 check(v.beginBoxSelection(at:boxStart),"beginBoxSelection starts on page")
 v.mouseDragged(with:event(.leftMouseDragged,280,450))
 v.mouseUp(with:event(.leftMouseUp,280,450))
+v.layout()
 check(v.boxLayer.path != nil,"boxLayer stays visible after drag before color pick")
+if let layers=v.layer?.sublayers, let bi=layers.firstIndex(of:v.boxLayer), let ci=layers.firstIndex(where:{$0 === v.scroll?.layer}) {
+ check(bi>ci && v.boxLayer.zPosition>0 && (v.bubble.layer?.zPosition ?? 0) > v.boxLayer.zPosition,"boxLayer stays strictly above PDFScrollView and below bubble, indices \(bi) vs \(ci) z=\(v.boxLayer.zPosition) bubbleZ=\(v.bubble.layer?.zPosition ?? -1)")
+} else { check(false,"boxLayer ordering not inspectable") }
+let boxBeforeScroll=v.boxLayer.path?.boundingBox ?? .null
+v.zoom(1.5)
+let boxAfterZoom=v.boxLayer.path?.boundingBox ?? .null
+check(!boxAfterZoom.isNull && abs(boxAfterZoom.width-boxBeforeScroll.width)>10,"boxLayer tracks zoom: \(boxBeforeScroll) -> \(boxAfterZoom)")
+v.fit("page");v.go(to:p);v.layoutDocumentView()
 _ = try v.command(["id":"audit","op":"clear"])
 check(v.boxLayer.path == nil,"clear removes boxLayer")
 v.render([["id":"A","style":"highlight","parts":[["num":1,"x":90,"y":400,"w":200,"h":30]]]])
@@ -210,6 +220,14 @@ let twoLines:[Dict]=[
 v.render([["id":"two-lines","style":"highlight","color":0,"parts":twoLines]])
 let lineRegions=v.regions.filter{$0.2 == "two-lines"}
 check(lineRegions.count == 2 && !lineRegions[0].1.bounds.intersects(lineRegions[1].1.bounds),"adjacent text lines stay separate, got \(lineRegions.count)")
+// Tightly-spaced mixed-height CJK/Latin lines (e.g. PPT slides: 40pt Latin+CJK line grazing 27.9pt CJK line) must never fuse into one giant rect.
+let mixedTightLines:[Dict]=[
+ ["num":1,"x":146,"y":219.7,"w":527.1,"h":40.0],
+ ["num":1,"x":34.2,"y":192.7,"w":112.0,"h":27.9]
+]
+v.render([["id":"mixed-tight","style":"highlight","color":4,"parts":mixedTightLines]])
+let mixedRegions=v.regions.filter{$0.2 == "mixed-tight"}
+check(mixedRegions.count == 2,"tight mixed-height adjacent lines stay separate, got \(mixedRegions.count)")
 v.go(to:p);v.layoutDocumentView()
 let line:Dict=["id":"s1","num":1,"style":"ink","color":4,"stroke":[["x":120,"y":400],["x":290,"y":400]]]
 v.render([line,["id":"symbol","num":1,"style":"symbol","symbol":"？","frame":["x":200,"y":470],"text":"？"]])
@@ -454,6 +472,186 @@ do {
   check(CATransform3DIsIdentity(dl.transform), "endPreview resets documentView.layer.transform to identity")
  }
  check(abs(v.scaleFactor - 1.5) < 0.01, "endPreview commits scaleFactor 1.5, got \(v.scaleFactor)")
+}
+// Build 20 regression: tight-leading selection bands, live CAShapeLayer overlay, atomic commit, legacy normalisation
+do {
+ let tightData=NSMutableData();var tightMedia=CGRect(x:0,y:0,width:612,height:792)
+ let tightGC=CGContext(consumer:CGDataConsumer(data:tightData as CFMutableData)!,mediaBox:&tightMedia,nil)!
+ tightGC.beginPDFPage(nil);NSGraphicsContext.saveGraphicsState();NSGraphicsContext.current=NSGraphicsContext(cgContext:tightGC,flipped:false)
+ let tightFont=NSFont(name:"Songti SC",size:28) ?? NSFont.systemFont(ofSize:28)
+ let tightLines=[
+  "荧光效应即X射线光致发光现象外层电子",
+  "补空位时将多余的能量用来辐射次级特征",
+  "线这种由X射线激发出的次级X射线称为荧",
+  "射线在一般的衍射工作中荧光X射线增加衍",
+  "射花样的背影是有害因素但荧光X射线的波",
+  "长只取决于物质中原子的种类由定律决定"
+ ]
+ for (i,l) in tightLines.enumerated() { (l as NSString).draw(at:CGPoint(x:60,y:600-CGFloat(i)*30.2),withAttributes:[.font:tightFont]) }
+ NSGraphicsContext.restoreGraphicsState();tightGC.endPDFPage();tightGC.closePDF()
+ let tightDoc=PDFDocument(data:tightData as Data)!, tightPage=tightDoc.page(at:0)!
+ v.render([]);v.document=tightDoc;v.fit("page");v.go(to:tightPage);v.layoutDocumentView()
+ let rawLines=(tightPage.selection(for:tightPage.bounds(for:.cropBox))?.selectionsByLine() ?? []).map{$0.bounds(for:tightPage)}
+ let rawOverlap=rawLines.count==6 ? rawLines[0].intersection(rawLines[1]).height : 0
+ check(rawLines.count==6 && rawOverlap>5,"tight fixture reproduces overlapping PDFKit line boxes: count=\(rawLines.count) overlap=\(rawOverlap)")
+ guard rawLines.count==6 else { print("failed checks",failures);exit(1) }
+ func ev(_ type:NSEvent.EventType,_ pt:CGPoint)->NSEvent {
+  let at=v.convert(v.convert(pt,from:tightPage),to:nil)
+  return NSEvent.mouseEvent(with:type,location:at,modifierFlags:[],timestamp:0,windowNumber:win.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:1)!
+ }
+ events=[]
+ let start=CGPoint(x:rawLines[0].minX+2,y:rawLines[0].midY)
+ let end=CGPoint(x:rawLines[5].maxX-2,y:rawLines[5].midY)
+ v.mouseDown(with:ev(.leftMouseDown,start))
+ var revs=[Int]();var livePath=true
+ for k in 1...6 {
+  let t=CGFloat(k)/6
+  v.mouseDragged(with:ev(.leftMouseDragged,CGPoint(x:start.x+(end.x-start.x)*t,y:start.y+(end.y-start.y)*t)))
+  revs.append(v.selectionRevision)
+  if v.selectionLayer.path == nil { livePath=false }
+ }
+ check(events.isEmpty,"no selection emit before mouseUp on tight-line drag: \(events)")
+ check(livePath,"selectionLayer draws live path during drag")
+ check(zip(revs,revs.dropFirst()).allSatisfy{$0<=$1} && Set(revs).count>=2,"selectionRevision grows monotonically during drag: \(revs)")
+ if let layers=v.layer?.sublayers, let si=layers.firstIndex(of:v.selectionLayer), let ci=layers.firstIndex(where:{$0 === v.scroll?.layer}) {
+  check(si>ci,"selectionLayer stays above PDFScrollView, indices \(si) vs \(ci)")
+ } else { check(false,"selectionLayer ordering not inspectable") }
+ v.mouseUp(with:ev(.leftMouseUp,end))
+ check(events == ["selection"],"mouseUp emits selection exactly once: \(events)")
+ let tightMark=v.selectedMark() ?? [:]
+ func num(_ v:Any?)->CGFloat { (v as? NSNumber)?.doubleValue ?? 0 }
+ var tightParts=(tightMark["parts"] as? [Dict] ?? []).map{CGRect(x:num($0["x"]),y:num($0["y"]),width:num($0["w"]),height:num($0["h"]))}
+ tightParts.sort{$0.maxY > $1.maxY}
+ check(tightParts.count==6 && (tightMark["geom"] as? Int)==2,"tight drag mark has 6 band parts with geom 2, got \(tightParts.count) geom \(tightMark["geom"] ?? "nil")")
+ var tightOverlap:CGFloat=0
+ var tightGaps=[CGFloat]()
+ for i in 1..<max(1,tightParts.count) {
+  tightOverlap=max(tightOverlap,tightParts[i-1].intersection(tightParts[i]).height)
+  tightGaps.append(tightParts[i-1].minY - tightParts[i].maxY)
+ }
+ check(tightParts.count==6 && tightOverlap<=0.01,"adjacent band rects do not overlap, max=\(tightOverlap)")
+ let allHeights=tightParts.map(\.height)
+ let heightSpread=(allHeights.max() ?? 0) - (allHeights.min() ?? 0)
+ check(allHeights.count==6 && heightSpread<=1.5,"all 6 tight rows have uniform height (spread<=1.5pt): \(allHeights)")
+ check(tightGaps.count==5 && tightGaps.allSatisfy{$0 >= 1.5 && $0 <= 4.5},"adjacent rows keep clean breathing gap: \(tightGaps)")
+ // Mixed CJK + Latin tight PPT lines: Latin/digits must not produce uneven tall bands
+ let mixedData=NSMutableData();var mixedMedia=CGRect(x:0,y:0,width:612,height:792)
+ let mixedGC=CGContext(consumer:CGDataConsumer(data:mixedData as CFMutableData)!,mediaBox:&mixedMedia,nil)!
+ mixedGC.beginPDFPage(nil)
+ NSGraphicsContext.saveGraphicsState();NSGraphicsContext.current=NSGraphicsContext(cgContext:mixedGC,flipped:false)
+ let mixedFont=NSFont(name:"PingFangSC-Regular",size:24) ?? NSFont.systemFont(ofSize:24)
+ let mixedLines=["电子与阳极靶的碰撞，阳极靶产生X射线，","线通过用金属铍（厚度约为0.2mm）做成的","窗口射出，即可提供给实验所用并用于衍射。","这是纯中文测试行用于检查高度是否均匀对齐。","再次混入英文XRD与数字123进行跨行测试。","最后一行纯中文确保首尾行高过渡自然均匀。"]
+ for (i,l) in mixedLines.enumerated() { (l as NSString).draw(at:CGPoint(x:50,y:620-CGFloat(i)*30.0),withAttributes:[.font:mixedFont]) }
+ NSGraphicsContext.restoreGraphicsState();mixedGC.endPDFPage();mixedGC.closePDF()
+ let mixedDoc=PDFDocument(data:mixedData as Data)!, mixedPage=mixedDoc.page(at:0)!
+ if let mSel=mixedPage.selection(for:mixedPage.bounds(for:.cropBox)) {
+  let rawMixed=mSel.selectionsByLine().map{$0.bounds(for:mixedPage)}
+  v.document=mixedDoc;v.fit("page");v.go(to:mixedPage);v.layoutDocumentView()
+  let mStart=CGPoint(x:rawMixed[0].minX+2,y:rawMixed[0].midY)
+  let mEnd=CGPoint(x:rawMixed[5].maxX-2,y:rawMixed[5].midY)
+  func mev(_ type:NSEvent.EventType,_ pt:CGPoint)->NSEvent {
+   let at=v.convert(v.convert(pt,from:mixedPage),to:nil)
+   return NSEvent.mouseEvent(with:type,location:at,modifierFlags:[],timestamp:0,windowNumber:win.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:1)!
+  }
+  v.mouseDown(with:mev(.leftMouseDown,mStart))
+  v.mouseDragged(with:mev(.leftMouseDragged,mEnd))
+  v.mouseUp(with:mev(.leftMouseUp,mEnd))
+  let mParts=((v.selectedMark()?["parts"] as? [Dict]) ?? []).map{CGRect(x:num($0["x"]),y:num($0["y"]),width:num($0["w"]),height:num($0["h"]))}.sorted{$0.maxY > $1.maxY}
+  let mHeights=mParts.map(\.height)
+  let mSpread=(mHeights.max() ?? 0)-(mHeights.min() ?? 0)
+  check(mParts.count==6 && mSpread<=2.5,"mixed CJK/Latin lines normalize to uniform heights (spread<=2.5pt): \(mHeights)")
+  // Restore tightDoc for subsequent assertions
+  v.render([]);v.document=tightDoc;v.fit("page");v.go(to:tightPage);v.layoutDocumentView()
+  v.mouseDown(with:ev(.leftMouseDown,start))
+  v.mouseDragged(with:ev(.leftMouseDragged,end))
+  v.mouseUp(with:ev(.leftMouseUp,end))
+ }
+ check(tightParts.allSatisfy{ r in rawLines.contains{ r.minY >= $0.minY-0.5 && r.maxY <= $0.maxY+0.5 } },"bands stay inside raw line boxes")
+ check(v.currentSelection != nil && v.selectedText != nil && v.selectionLayer.path != nil,"model selection and overlay active after mouseUp")
+ events=[]
+ NotificationCenter.default.post(name:.PDFViewSelectionChanged,object:v)
+ RunLoop.main.run(until:Date().addingTimeInterval(0.05))
+ check(events.isEmpty && v.currentSelection != nil && v.selectionLayer.path != nil,"spurious selectionChanged during model is ignored: \(events)")
+ v.zoom(1.6)
+ let zoomExpected=tightParts.reduce(CGRect.null){ acc,r in
+  let vr=v.convert(r,from:tightPage).intersection(v.bounds)
+  return vr.isNull ? acc : acc.union(vr)
+ }
+ let zoomBB=v.selectionLayer.path?.boundingBox ?? .null
+ check(v.selectionLayer.path != nil && abs(zoomBB.minX-zoomExpected.minX)<1 && abs(zoomBB.minY-zoomExpected.minY)<1 && abs(zoomBB.width-zoomExpected.width)<1 && abs(zoomBB.height-zoomExpected.height)<1,"overlay tracks geometry at 1.6x zoom: \(zoomBB) vs \(zoomExpected)")
+ _=v.scrollBy(dy:60)
+ let scrollExpected=tightParts.reduce(CGRect.null){ acc,r in
+  let vr=v.convert(r,from:tightPage).intersection(v.bounds)
+  return vr.isNull ? acc : acc.union(vr)
+ }
+ let scrollBB=v.selectionLayer.path?.boundingBox ?? .null
+ check(v.selectionLayer.path != nil && abs(scrollBB.minY-scrollExpected.minY)<1 && abs(scrollBB.height-scrollExpected.height)<1,"overlay tracks geometry after scroll: \(scrollBB) vs \(scrollExpected)")
+ v.previewZoom(1.3,at:CGPoint(x:v.bounds.midX,y:v.bounds.midY),phase:.began)
+ check(v.selectionLayer.isHidden,"previewZoom hides selection overlay")
+ v.endPreview(commit:true,instant:true)
+ check(!v.selectionLayer.isHidden && v.selectionLayer.path != nil,"endPreview restores selection overlay")
+ let commitParts=tightParts.map { r -> Dict in ["num":1,"x":r.minX,"y":r.minY,"w":r.width,"h":r.height] }
+ let tightNote:Dict=["id":"tight-note","style":"highlight","color":4,"geom":2,"quote":"tight","num":1,"parts":commitParts]
+ _=try v.command(["id":"audit","op":"append","note":tightNote,"clear":true])
+ let tightRegions=v.regions.filter{$0.2=="tight-note"}
+ check(v.currentSelection == nil && v.selectionLayer.path == nil && v.selectedText == nil,"atomic append clear:true clears model and overlay")
+ var sameIDClipped=false
+ for (_,a,_) in tightRegions {
+  let b=a.bounds
+  let matched=commitParts.contains { p -> Bool in
+   let x=num(p["x"]),y=num(p["y"]),w=num(p["w"]),h=num(p["h"])
+   return abs(x-b.minX)<0.01 && abs(y-b.minY)<0.01 && abs(w-b.width)<0.01 && abs(h-b.height)<0.01
+  }
+  if !matched { sameIDClipped=true }
+ }
+ check(tightRegions.count==6 && !sameIDClipped,"append stores 6 same-id parts without cross-clipping, got \(tightRegions.count)")
+ let legacyParts=rawLines.prefix(2).map{["num":1,"x":$0.minX,"y":$0.minY,"w":$0.width,"h":$0.height] as Dict}
+ v.render([["id":"legacy","style":"highlight","color":0,"parts":legacyParts]])
+ let legacyRegions=v.regions.filter{$0.2=="legacy"}
+ check(legacyRegions.count==2 && !legacyRegions[0].1.bounds.intersects(legacyRegions[1].1.bounds),"legacy overlapping line boxes normalize to disjoint bands: \(legacyRegions.map{$0.1.bounds})")
+ // Disjoint-X cross-line selection (end of line 1 -> start of line 2) must still separate overlapping boxes
+ let staggerLines:[CGRect]=[
+  CGRect(x:418.75,y:336.11,width:289.8,height:41.95),
+  CGRect(x:34.2,y:307.87,width:292.15,height:40.0)
+ ]
+ let staggerNorm=v.normalizeLineRects(staggerLines)
+ check(staggerNorm.count==2 && staggerNorm[0].minY > staggerNorm[1].maxY + 1.5,"staggered non-overlapping-X cross-line rects separate cleanly: \(staggerNorm)")
+ // Consecutive inflated lines next to compact lines must propagate height normalization
+ let cascadeLines:[CGRect]=[
+  CGRect(x:372.8,y:365.5,width:326.6,height:40.0),
+  CGRect(x:399.8,y:331.9,width:312.2,height:40.0),
+  CGRect(x:399.8,y:305.0,width:309.5,height:27.9)
+ ]
+ let cascadeNorm=v.normalizeLineRects(cascadeLines)
+ let cascadeSpread=(cascadeNorm.map(\.height).max() ?? 0) - (cascadeNorm.map(\.height).min() ?? 0)
+ check(cascadeNorm.count==3 && cascadeSpread < 2.0,"cascaded inflated rows normalize uniformly, heights=\(cascadeNorm.map(\.height))")
+ // Single-line legacy inflated note snaps to page visual band rather than staying 37pt tall
+ let singleParts:[Dict]=[["num":1,"x":rawLines[1].minX+20,"y":rawLines[1].minY,"w":120,"h":rawLines[1].height]]
+ let singleLegacy:Dict=["id":"single-legacy","style":"highlight","color":4,"num":1,"parts":singleParts]
+ v.render([singleLegacy])
+ let singleRegion=v.regions.first{$0.2=="single-legacy"}
+ check(singleRegion != nil && singleRegion!.1.bounds.height < rawLines[1].height - 5,"single-line legacy note snaps to compact visual band: \(singleRegion?.1.bounds.height ?? -1) vs raw \(rawLines[1].height)")
+ // Bottom horizontal scrollbar stays hidden while horizontal panning still works at 1.6x zoom
+ v.fit("width")
+ check(v.scroll?.hasHorizontalScroller == false && (v.scroll?.horizontalScroller?.alphaValue ?? 0) == 0,"PDF horizontal scrollbar stays hidden")
+ v.zoom(1.6)
+ check(v.scroll?.hasHorizontalScroller == false && (v.scroll?.horizontalScroller?.alphaValue ?? 0) == 0,"PDF horizontal scrollbar stays hidden after zoom")
+ let movedH=v.scrollBy(dx:20) || v.scrollBy(dx:-20)
+ check(movedH && v.scroll?.hasHorizontalScroller == false,"horizontal panning still works while horizontal scrollbar stays hidden")
+ v.render([]);events=[]
+ if let staleSel=tightPage.selection(for:NSRange(location:0,length:4)) {
+  v.setCurrentSelection(staleSel,animate:false)
+  NotificationCenter.default.post(name:.PDFViewSelectionChanged,object:v)
+  let one=CGPoint(x:rawLines[5].minX+2,y:rawLines[5].midY)
+  let oneEnd=CGPoint(x:rawLines[5].midX,y:rawLines[5].midY)
+  v.mouseDown(with:ev(.leftMouseDown,one))
+  v.mouseDragged(with:ev(.leftMouseDragged,oneEnd))
+  v.mouseUp(with:ev(.leftMouseUp,oneEnd))
+  let afterNew=events
+  RunLoop.main.run(until:Date().addingTimeInterval(0.06))
+  let finalMark=v.selectedMark()
+  check(afterNew.contains("selection") && v.currentSelection != nil && v.selectionLayer.path != nil && finalMark?["parts"] != nil,"stale debounced callback keeps newer selection: events=\(events) mark=\(finalMark != nil)")
+ } else { check(false,"stale selection fixture missing") }
 }
 v.render([]);v.document=original;v.go(to:p);v.layoutDocumentView()
 print("failed checks",failures);exit(failures>0 ? 1:0)

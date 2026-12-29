@@ -49,6 +49,15 @@ private final class InkPreview: NSView {
     func reset(){stroke.removeAllPoints();needsDisplay=true}
 }
 private enum ResizeAxis { case right, bottom, corner }
+private final class HiddenScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+    override class func scrollerWidth(for controlSize: NSControl.ControlSize, scrollerStyle: NSScroller.Style) -> CGFloat { 0 }
+    override func draw(_ dirtyRect: NSRect) {}
+    override func drawKnob() {}
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {}
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 private final class MoveBarView: NSView {
     var onDrag: ((NSEvent, Bool) -> Void)?
     private var dragging = false
@@ -170,6 +179,133 @@ private final class InlineTextBox: NSView, NSTextViewDelegate {
         handleCorner.frame = NSRect(x: bounds.width - 7, y: bounds.height - 7, width: 14, height: 14)
     }
 }
+// A row-based text selection with the final, non-overlapping display geometry
+// (one band per selected line, in PDF page coordinates) computed once here and
+// reused by the live overlay, the commit payload and the bubble.
+private struct VisualPick {
+    let selection: PDFSelection
+    let text: String
+    let parts: [CGRect]
+}
+// PDFKit reports a line box taller than the line pitch on tightly-spaced slides
+// (e.g. 40pt boxes on mixed Latin/CJK lines next to 27.9pt CJK lines every 33.6pt),
+// so adjacent boxes overlap or vary wildly in height. First normalise inflated mixed
+// line boxes toward compact same-paragraph neighbours, then separate remaining tight
+// neighbours at their midline with a consistent small breathing gap (keeping first/last
+// rows balanced), and apply only a gentle inset on free edges.
+private func bandRects(_ rects: [CGRect], centers: [CGFloat]? = nil, requireHorizontalOverlap: Bool = false) -> [CGRect] {
+    let n = rects.count
+    guard n > 0 else { return [] }
+    let cs = centers ?? rects.map { $0.midY }
+    precondition(cs.count == n, "bandRects centers count mismatch")
+    var lo = rects.map { $0.minY }
+    var hi = rects.map { $0.maxY }
+    var normalized = [Bool](repeating: false, count: n)
+    var cutLo = [Bool](repeating: false, count: n)
+    var cutHi = [Bool](repeating: false, count: n)
+    if n > 1 {
+        // Pass 1: find nearest vertical neighbour above/below each row and
+        // iteratively pull down Latin-inflated boxes that fill >=90% of pitch
+        // toward adjacent tighter same-paragraph rows.
+        var above = [(idx: Int, dy: CGFloat)?](repeating: nil, count: n)
+        var below = [(idx: Int, dy: CGFloat)?](repeating: nil, count: n)
+        for i in 0..<n {
+            let a = rects[i]
+            guard !a.isEmpty else { continue }
+            for j in 0..<n where j != i {
+                let b = rects[j]
+                guard !b.isEmpty else { continue }
+                if requireHorizontalOverlap {
+                    guard min(a.maxX, b.maxX) - max(a.minX, b.minX) > 0.01 else { continue }
+                }
+                let dy = cs[j] - cs[i]
+                let ady = abs(dy)
+                guard ady > min(a.height, b.height) * 0.45, ady <= max(a.height, b.height) * 2.1 else { continue }
+                if dy > 0 {
+                    if above[i] == nil || ady < above[i]!.dy { above[i] = (j, ady) }
+                } else {
+                    if below[i] == nil || ady < below[i]!.dy { below[i] = (j, ady) }
+                }
+            }
+        }
+        for _ in 0..<3 {
+            var changed = false
+            for i in 0..<n {
+                let a = rects[i]
+                let curH = hi[i] - lo[i]
+                guard !a.isEmpty, curH > 1 else { continue }
+                let nbrs = [above[i], below[i]].compactMap { $0 }
+                var refH: CGFloat = 0
+                var minPitch = CGFloat.infinity
+                for (j, dy) in nbrs {
+                    let bh = hi[j] - lo[j]
+                    if bh < curH * 0.86, bh >= curH * 0.55, curH >= dy * 0.90 {
+                        refH = max(refH, bh)
+                        minPitch = min(minPitch, dy)
+                    }
+                }
+                if refH > 0, minPitch.isFinite {
+                    let targetH = min(curH, max(refH * 1.02, minPitch * 0.82))
+                    if targetH < curH - 0.2 {
+                        let half = targetH * 0.5
+                        lo[i] = max(a.minY, cs[i] - half)
+                        hi[i] = min(a.maxY, cs[i] + half)
+                        normalized[i] = true
+                        changed = true
+                    }
+                }
+            }
+            if !changed { break }
+        }
+        // Pass 2: separate overlapping or overly tight neighbours around their midline
+        // with a consistent breathing gap so bands never weld together with 0pt seam.
+        for i in 0..<n {
+            let a = rects[i]
+            guard !a.isEmpty else { continue }
+            for j in 0..<n where j != i {
+                let b = rects[j]
+                guard !b.isEmpty else { continue }
+                if requireHorizontalOverlap {
+                    guard min(a.maxX, b.maxX) - max(a.minX, b.minX) > 0.01 else { continue }
+                }
+                let dy = abs(cs[i] - cs[j])
+                guard dy > min(a.height, b.height) * 0.45 else { continue }
+                let gap = min(dy * 0.10, 2.6)
+                let mid = (cs[i] + cs[j]) * 0.5
+                // Require the midline to sit inside both current boxes (or with tight proximity).
+                guard mid > lo[i] - gap, mid < hi[i] + gap,
+                      mid > lo[j] - gap, mid < hi[j] + gap else { continue }
+                if cs[j] < cs[i] {
+                    let sep = mid + gap * 0.5
+                    if lo[i] < sep && sep < hi[i] - 1.0 { lo[i] = sep; cutLo[i] = true }
+                } else {
+                    let sep = mid - gap * 0.5
+                    if hi[i] > sep && sep > lo[i] + 1.0 { hi[i] = sep; cutHi[i] = true }
+                }
+            }
+        }
+        // Balance first/last rows of a tight-leading paragraph when only one edge was clipped.
+        for i in 0..<n where !normalized[i] && cutLo[i] != cutHi[i] {
+            let half = cutLo[i] ? (cs[i] - lo[i]) : (hi[i] - cs[i])
+            if half > 1.0 {
+                if !cutHi[i] { hi[i] = min(hi[i], cs[i] + half); cutHi[i] = true }
+                if !cutLo[i] { lo[i] = max(lo[i], cs[i] - half); cutLo[i] = true }
+            }
+        }
+    }
+    var out = [CGRect](repeating: .zero, count: n)
+    for i in 0..<n {
+        let r = rects[i]
+        if r.isEmpty { out[i] = r; continue }
+        let curH = max(1, hi[i] - lo[i])
+        let inset = min(curH * 0.055, 1.3)
+        var a = lo[i], b = hi[i]
+        if !cutLo[i] { a += inset }
+        if !cutHi[i] { b -= inset }
+        out[i] = b - a > 0.5 ? CGRect(x: r.minX, y: a, width: r.width, height: b - a) : r
+    }
+    return out
+}
 // PDFKit follows content-stream order, which can put the right side of an
 // equation several paragraphs before its left side. Index in PDF coordinates
 // so zoom and scrolling never invalidate the rows.
@@ -182,6 +318,16 @@ private struct VisualRows {
         let baseline: CGRect
         var bounds: CGRect
         var runs: [Run]
+        // Final display geometry for this visual line: same horizontal extent as
+        // `bounds`, vertically clipped against overlapping neighbours and inset
+        // on free sides. Adjacent bands never overlap.
+        var band: CGRect
+        init(baseline: CGRect, bounds: CGRect, runs: [Run]) {
+            self.baseline = baseline
+            self.bounds = bounds
+            self.runs = runs
+            self.band = bounds
+        }
     }
     let page: PDFPage
     private var rows = [Row]()
@@ -263,45 +409,77 @@ private struct VisualRows {
         bands.sort { $0.baseline.midY > $1.baseline.midY }
         rows = bands
         let threshold = max(3, bands.count / 4)
-        guard gutters.count >= threshold else { return }
-        let centers = gutters.map { ($0.lowerBound + $0.upperBound) / 2 }.sorted()
-        let middle = centers[centers.count / 2]
-        guard gutters.filter({$0.contains(middle)}).count >= threshold else { return }
-        divider = middle
-        // Read down each column. A full-width heading or footer separates
-        // blocks and is included once, in its original position.
-        rows.removeAll(keepingCapacity:true)
-        var right = [Row]()
-        for band in bands {
-            if band.runs.contains(where:{ $0.bounds.minX < middle && $0.bounds.maxX > middle }) {
+        if gutters.count >= threshold {
+            let centers = gutters.map { ($0.lowerBound + $0.upperBound) / 2 }.sorted()
+            let middle = centers[centers.count / 2]
+            if gutters.filter({$0.contains(middle)}).count >= threshold {
+                divider = middle
+                // Read down each column. A full-width heading or footer separates
+                // blocks and is included once, in its original position.
+                rows.removeAll(keepingCapacity:true)
+                var right = [Row]()
+                for band in bands {
+                    if band.runs.contains(where:{ $0.bounds.minX < middle && $0.bounds.maxX > middle }) {
+                        rows += right
+                        right.removeAll(keepingCapacity:true)
+                        rows.append(band)
+                        continue
+                    }
+                    for side in [false,true] {
+                        let parts = band.runs.filter { ($0.bounds.midX > middle) == side }
+                        guard let widest = parts.max(by: { $0.bounds.width < $1.bounds.width }) else { continue }
+                        let row = Row(baseline:widest.bounds,bounds:parts.reduce(CGRect.null){$0.union($1.bounds)},runs:parts)
+                        if side { right.append(row) } else { rows.append(row) }
+                    }
+                }
                 rows += right
-                right.removeAll(keepingCapacity:true)
-                rows.append(band)
-                continue
-            }
-            for side in [false,true] {
-                let parts = band.runs.filter { ($0.bounds.midX > middle) == side }
-                guard let widest = parts.max(by: { $0.bounds.width < $1.bounds.width }) else { continue }
-                let row = Row(baseline:widest.bounds,bounds:parts.reduce(CGRect.null){$0.union($1.bounds)},runs:parts)
-                if side { right.append(row) } else { rows.append(row) }
             }
         }
-        rows += right
+        computeBands()
+    }
+
+    private mutating func computeBands() {
+        guard !rows.isEmpty else { return }
+        let bands = bandRects(rows.map { $0.bounds }, centers: rows.map { $0.baseline.midY }, requireHorizontalOverlap: true)
+        for i in rows.indices { rows[i].band = bands[i] }
+    }
+
+    func snapBand(for rect: CGRect) -> CGRect? {
+        var best: Row?
+        var bestDy = CGFloat.infinity
+        for row in rows {
+            guard min(row.bounds.maxX, rect.maxX) - max(row.bounds.minX, rect.minX) > 0.5 else { continue }
+            let dy = abs(row.bounds.midY - rect.midY)
+            let dh = abs(row.bounds.height - rect.height)
+            if dy <= 2.5 && dh <= 4.0 && dy < bestDy {
+                best = row
+                bestDy = dy
+            }
+        }
+        guard let row = best, !row.band.isEmpty else { return nil }
+        let freeInset = min(row.bounds.height * 0.055, 1.3) * 2
+        guard row.bounds.height - row.band.height > freeInset + 1.5,
+              row.band.minY >= rect.minY - 0.5,
+              row.band.maxY <= rect.maxY + 0.5,
+              row.band.height <= rect.height - 1.5 else { return nil }
+        return CGRect(x: rect.minX, y: row.band.minY, width: rect.width, height: row.band.height)
     }
 
     // Horizontal motion (including dragging past a short line) never
     // switches rows. A small dead zone between lines filters hand jitter.
+    // Distances use the non-overlapping band so the overlap strip of tight
+    // lines resolves to whichever line the pointer is physically nearer.
     func nearest(_ pt: CGPoint, retaining previous: Int? = nil) -> Int? {
         var best: Int?
         var score = CGFloat.infinity
         for (i, row) in rows.enumerated() {
-            let r = row.bounds
+            let r = row.band.isEmpty ? row.bounds : row.band
             let dy = max(0, max(r.minY - pt.y, pt.y - r.maxY))
             let bias = previous == i ? min(1.6, row.baseline.height * 0.12) : 0
             let otherColumn = divider.map { x in
                 (pt.x < x && r.minX >= x) || (pt.x >= x && r.maxX <= x)
             } ?? false
-            let distance = dy + abs(row.baseline.midY - pt.y) * 0.12 - bias + (otherColumn ? r.height * 2 : 0)
+            let distance = dy + abs(row.baseline.midY - pt.y) * 0.12 - bias + (otherColumn ? row.bounds.height * 2 : 0)
             if distance < score { best = i; score = distance }
         }
         return best
@@ -318,15 +496,20 @@ private struct VisualRows {
     func contains(_ pt: CGPoint) -> Bool {
         if vertical.contains(where: { $0.bounds.contains(pt) }) { return true }
         guard let i = nearest(pt) else { return false }
-        return rows[i].bounds.insetBy(dx: -8, dy: -3).contains(pt)
+        return rows[i].bounds.insetBy(dx: -8, dy: -3).contains(pt) &&
+            rows[i].band.insetBy(dx: -8, dy: -3).contains(pt)
     }
 
     // PDFKit can put equation glyphs and diagram labels over the same
     // horizontal interval. Clip only within a run's own character indices.
-    private func clipped(_ run: Run, from x: CGFloat, to end: CGFloat) -> PDFSelection? {
+    // The probe is limited to the row's band so a tightly-spaced neighbour
+    // line can never contribute glyphs to this row.
+    private func clipped(_ run: Run, band: CGRect, from x: CGFloat, to end: CGFloat) -> PDFSelection? {
         let r = run.bounds
         if x <= r.minX && end >= r.maxX { return page.selection(for: run.range) }
-        let strip = CGRect(x: x, y: r.midY - r.height * 0.2, width: end - x, height: r.height * 0.4)
+        let y = band.isEmpty ? r.midY - r.height * 0.2 : band.minY
+        let h = band.isEmpty ? r.height * 0.4 : band.height
+        let strip = CGRect(x: x, y: y, width: max(0.5, end - x), height: max(1, h))
         guard let hit = page.selection(for: strip) else { return nil }
         for i in 0..<hit.numberOfTextRanges(on: page) {
             let part = NSIntersectionRange(run.range, hit.range(at: i, on: page))
@@ -344,7 +527,7 @@ private struct VisualRows {
             $0.bounds.minX <= left && $0.bounds.maxX >= right && $0.bounds.contains(a)
         }.sorted { abs($0.bounds.midY - a.y) < abs($1.bounds.midY - a.y) }
         for run in candidates {
-            guard let piece = clipped(run,from:left,to:right), let text = piece.string else { continue }
+            guard let piece = clipped(run, band: row.band, from: left, to: right), let text = piece.string else { continue }
             let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty && clean.unicodeScalars.allSatisfy({ CharacterSet.letters.contains($0) }) &&
                 (clean.count > 1 || clean.unicodeScalars.first?.properties.isIdeographic == true) {
@@ -354,11 +537,15 @@ private struct VisualRows {
         return nil
     }
 
-    func selectLine(at pt: CGPoint) -> (PDFSelection, String)? {
+    func selectLine(at pt: CGPoint) -> VisualPick? {
         if let run = vertical.first(where: { $0.bounds.insetBy(dx: -4, dy: -4).contains(pt) }),
            let sel = page.selection(for: run.range), let text = sel.string,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return (sel, text)
+            let b = sel.bounds(for: page)
+            let x = b.width > 0.1 ? b.minX : run.bounds.minX
+            let w = b.width > 0.1 ? b.width : run.bounds.width
+            let area = bandRects([CGRect(x: x, y: run.bounds.minY, width: w, height: run.bounds.height)])[0]
+            return VisualPick(selection: sel, text: text, parts: [area])
         }
         guard let idx = nearest(pt), rows[idx].bounds.insetBy(dx: -10, dy: -5).contains(pt) else { return nil }
         let row = rows[idx]
@@ -368,7 +555,7 @@ private struct VisualRows {
                       endpoint: &cursor)
     }
 
-    func selectWord(at pt: CGPoint) -> (PDFSelection, String)? {
+    func selectWord(at pt: CGPoint) -> VisualPick? {
         guard let idx = nearest(pt), rows[idx].bounds.insetBy(dx: -6, dy: -4).contains(pt) else { return nil }
         let row = rows[idx]
         if let word = page.selectionForWord(at: pt) {
@@ -376,7 +563,10 @@ private struct VisualRows {
             if !wb.isEmpty, wb.insetBy(dx: -5, dy: -4).contains(pt),
                min(wb.maxY, row.bounds.maxY + 2) > max(wb.minY, row.bounds.minY - 2),
                let s = word.string, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return (word, s)
+                let parts = wb.width > 0.1
+                    ? [CGRect(x: wb.minX, y: row.band.minY, width: wb.width, height: row.band.height)]
+                    : []
+                return VisualPick(selection: word, text: s, parts: parts)
             }
         }
         for half: CGFloat in [5, 9, 13] {
@@ -384,14 +574,14 @@ private struct VisualRows {
             if let pick = select(CGPoint(x: max(row.bounds.minX, pt.x - half), y: pt.y),
                                  CGPoint(x: min(row.bounds.maxX, pt.x + half), y: pt.y),
                                  endpoint: &cursor),
-               !pick.1.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+               !pick.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return pick
             }
         }
         return nil
     }
 
-    func select(_ a: CGPoint, _ b: CGPoint, endpoint: inout Int?) -> (PDFSelection, String)? {
+    func select(_ a: CGPoint, _ b: CGPoint, endpoint: inout Int?) -> VisualPick? {
         if let run = vertical.first(where: { $0.bounds.contains(a) }) {
             let r = run.bounds
             let strip = CGRect(x:r.midX-r.width/4,y:min(a.y,b.y),width:r.width/2,height:abs(a.y-b.y))
@@ -399,7 +589,10 @@ private struct VisualRows {
             for i in 0..<hit.numberOfTextRanges(on:page) {
                 let range=NSIntersectionRange(run.range,hit.range(at:i,on:page))
                 if range.length > 0, let piece = page.selection(for:range), let text = piece.string {
-                    return (piece,text)
+                    let bnds = piece.bounds(for: page)
+                    let xr = bnds.width > 0.1 ? bnds : r
+                    let area = bandRects([CGRect(x: xr.minX, y: r.minY, width: xr.width, height: r.height)])[0]
+                    return VisualPick(selection: piece, text: text, parts: [area])
                 }
             }
             return nil
@@ -409,22 +602,37 @@ private struct VisualRows {
             (b.y < bottom.bounds.minY - 2 ? edge(start:false) : b))
         guard let first = nearest(a), let last = nearest(b, retaining: endpoint) else { return nil }
         endpoint = last
-        if first == last, let match = localText(in:rows[first],from:a,to:b) { return match }
+        if first == last, let match = localText(in: rows[first], from: a, to: b) {
+            let row = rows[first]
+            let bnds = match.0.bounds(for: page)
+            let parts = bnds.width > 0.1
+                ? [CGRect(x: bnds.minX, y: row.band.minY, width: bnds.width, height: row.band.height)]
+                : []
+            return VisualPick(selection: match.0, text: match.1, parts: parts)
+        }
         let forward = first < last || (first == last && a.x <= b.x)
         let lo = min(first, last), hi = max(first, last)
         let result = PDFSelection(document: doc)
         var text = [String]()
+        var parts = [CGRect]()
         for i in lo...hi {
             let row = rows[i]
             let left = i == lo ? (forward ? a.x : b.x) : row.bounds.minX
             let right = i == hi ? (forward ? b.x : a.x) : row.bounds.maxX
             var line = ""
+            var lineMinX = CGFloat.infinity
+            var lineMaxX = -CGFloat.infinity
             for run in row.runs {
                 let r = run.bounds
                 let x = max(left, r.minX), width = min(right, r.maxX) - x
                 guard width > 0 else { continue }
-                guard let piece = clipped(run, from:x, to:x + width), let s = piece.string else { continue }
+                guard let piece = clipped(run, band: row.band, from: x, to: x + width), let s = piece.string else { continue }
                 result.add(piece)
+                let pb = piece.bounds(for: page)
+                if pb.width > 0.01 && pb.minX.isFinite && pb.maxX.isFinite {
+                    lineMinX = min(lineMinX, pb.minX)
+                    lineMaxX = max(lineMaxX, pb.maxX)
+                }
                 let fragment = s.trimmingCharacters(in: .newlines)
                 if fragment == "\u{F0AE}", r.minY > row.baseline.midY, !line.isEmpty {
                     line += "\u{20D7}" // Symbol font arrow above the preceding variable
@@ -432,11 +640,17 @@ private struct VisualRows {
                     line += fragment
                 }
             }
-            if !line.isEmpty { text.append(line) }
+            if !line.isEmpty {
+                text.append(line)
+                if lineMinX.isFinite, lineMaxX - lineMinX > 0.5 {
+                    parts.append(CGRect(x: lineMinX, y: row.band.minY,
+                                        width: lineMaxX - lineMinX, height: row.band.height))
+                }
+            }
         }
         // PDFSelection.add reorders the ranges again. Keep the visual text for
-        // both the annotation quote and Copy, leaving native drawing intact.
-        return text.isEmpty ? nil : (result, text.joined(separator: "\n"))
+        // both the annotation quote and Copy, and the band geometry for drawing.
+        return text.isEmpty ? nil : VisualPick(selection: result, text: text.joined(separator: "\n"), parts: parts)
     }
 }
 
@@ -447,22 +661,53 @@ final class StudyPDF: PDFView {
     private struct PageSpan {
         let end: VisualRows
         let fixed: PDFSelection
+        let fixedParts: [(page: PDFPage, rect: CGRect)]
         let text: String
         let forward: Bool
         var endpoint: Int?
     }
     private var span: PageSpan?
-    private weak var visualSelection: PDFSelection?
-    private var visualText: String?
+    // Single source of truth for row-based ("visual") selections. PDFKit's own
+    // selection stays empty while a model is active, so its legacy full-line
+    // overlay can never double-draw or deliver late selection-changed events
+    // into the new state machine.
+    private struct SelectionModel {
+        let selection: PDFSelection
+        let text: String?
+        let parts: [(page: PDFPage, rect: CGRect)]
+        let signature: String
+    }
+    private var model: SelectionModel?
+    private(set) var selectionRevision = 0
+    private var selectionEmitted = false
+    private var lastEmittedSignature = ""
+    private var findSelectionActive = false
+    private var suppressNativeClear = false
+    let selectionLayer = CAShapeLayer()
+    override var currentSelection: PDFSelection? {
+        get { model?.selection ?? super.currentSelection }
+        set {
+            clearModelOnly()
+            super.currentSelection = newValue
+        }
+    }
+    override func setCurrentSelection(_ selection: PDFSelection?, animate: Bool) {
+        // A non-nil external selection (find, tests, PDFKit navigation) takes
+        // over; a nil reset from PDFKit internals keeps our model alive.
+        if selection != nil { clearModelOnly() }
+        super.setCurrentSelection(selection, animate: animate)
+    }
     var selectedText: String? {
-        guard let selection = currentSelection else { return nil }
-        return selection === visualSelection ? visualText : selection.string
+        if let model { return model.text ?? model.selection.string }
+        return super.currentSelection?.string
     }
     override func copy(_ sender: Any?) {
-        guard visualSelection != nil, currentSelection === visualSelection,
-              document?.allowsCopying == true, let text = selectedText, text != currentSelection?.string else { super.copy(sender); return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        if model != nil, document?.allowsCopying == true, let text = selectedText, !text.isEmpty {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            return
+        }
+        super.copy(sender)
     }
     private lazy var trail:InkPreview = {
         let view=InkPreview(frame:bounds);view.autoresizingMask=[.width,.height]
@@ -488,8 +733,6 @@ final class StudyPDF: PDFView {
     private var lastErasePoint:(PDFPage,CGPoint)?
     private var inkPreviews=[String:InkPreview]()
     private var inkToken=""
-    private var suppressSelection=false
-    private var selectionEmitted=false
     private var lastCrossPageTime:CFAbsoluteTime=0
     private var lastBubbleColor = -1
     private var lastBubbleClozeColor = -1
@@ -552,7 +795,7 @@ final class StudyPDF: PDFView {
     }
     func cancelGesture(){
         if erasing {handle("eraseEnd")};erasing=false;lastErasePoint=nil;markStart=nil;selectingMark=false;span=nil
-        inkPage=nil;inkPoints=[];trail.reset();startBox=nil;boxPage=nil;boxLayer.path=nil
+        inkPage=nil;inkPoints=[];trail.reset();startBox=nil;boxPage=nil;boxPageRect=nil;boxLayer.path=nil
     }
     private func erasePoint(_ pos:CGPoint,_ phase:String) {
         if phase=="start" {lastErasePoint=nil}
@@ -590,48 +833,33 @@ final class StudyPDF: PDFView {
         let inVisual = visualRows?.contains(pt) == true
         guard item != nil || inVisual || clicks >= 2 else {return false}
         if clicks>=3 {
-            var picked:(PDFSelection,String?)?
+            var picked: VisualPick?
             if let vline=visualRows?.selectLine(at:pt) {
-                picked=(vline.0,vline.1)
+                picked=vline
             } else if let line=page.selectionForLine(at:pt),line.bounds(for:page).insetBy(dx:-6,dy:-6).contains(pt),
-                      !(line.string ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
-                picked=(line,nil)
+                      let text=line.string, !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+                picked=VisualPick(selection: line, text: text, parts: [])
             }
-            if let (sel,quote)=picked {
-                bubble.isHidden=true;clearSelectionSilently();lastCrossPageTime=0
-                suppressSelection=true
-                setCurrentSelection(sel,animate:false)
-                visualSelection = quote == nil ? nil : currentSelection
-                visualText = quote
-                suppressSelection=false
-                emitSelectionNow();return true
-            }
+            if let pick=picked, installPick(pick, on: page) { return true }
             guard item != nil else {return false}
         }
         if clicks==2 {
-            var picked:(PDFSelection,String?)?
+            var picked: VisualPick?
             if let vword=visualRows?.selectWord(at:pt) {
-                picked=(vword.0,vword.1)
+                picked=vword
             } else if let word=page.selectionForWord(at:pt),word.bounds(for:page).insetBy(dx:-4,dy:-4).contains(pt),
-                      !(word.string ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
-                picked=(word,nil)
+                      let text=word.string, !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+                picked=VisualPick(selection: word, text: text, parts: [])
             } else {
                 for half:CGFloat in [6,10,14] {
                     if let s=page.selection(from:CGPoint(x:pt.x-half,y:pt.y),to:CGPoint(x:pt.x+half,y:pt.y)),
-                       !(s.string ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
-                        picked=(s,nil);break
+                       let text=s.string, !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+                        picked=VisualPick(selection: s, text: text, parts: [])
+                        break
                     }
                 }
             }
-            if let (sel,quote)=picked {
-                bubble.isHidden=true;clearSelectionSilently();lastCrossPageTime=0
-                suppressSelection=true
-                setCurrentSelection(sel,animate:false)
-                visualSelection = quote == nil ? nil : currentSelection
-                visualText = quote
-                suppressSelection=false
-                emitSelectionNow();return true
-            }
+            if let pick=picked, installPick(pick, on: page) { return true }
             guard item != nil else {return false}
         }
         bubble.isHidden=true
@@ -643,15 +871,28 @@ final class StudyPDF: PDFView {
         dragRow = visualRows?.nearest(pt)
         markStart=(page,pt,pos,item?.2);selectingMark=true;return true
     }
+    private func installPick(_ pick: VisualPick, on page: PDFPage) -> Bool {
+        let clean = pick.text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        let parts = pick.parts.isEmpty
+            ? normalizedParts(pick.selection)
+            : pick.parts.map { (page, $0) }
+        guard !parts.isEmpty else { return false }
+        bubble.isHidden = true
+        lastCrossPageTime = 0
+        applySelection(pick.selection, text: pick.text, parts: parts, emit: true)
+        return true
+    }
     // Cache the stationary pages for the duration of a drag. Only the
     // page containing the pointer should be reselected on each mouse move.
-    private func acrossPages(from start: VisualRows, at anchor: CGPoint, to end: PDFPage, at target: CGPoint) -> (PDFSelection, String)? {
+    private func acrossPages(from start: VisualRows, at anchor: CGPoint, to end: PDFPage, at target: CGPoint) -> (PDFSelection, String, [(page: PDFPage, rect: CGRect)])? {
         guard let doc = document else { return nil }
         if span?.end.page !== end {
             let a = doc.index(for:start.page), b = doc.index(for:end)
             guard a != NSNotFound, b != NSNotFound, a != b else { return nil }
             let forward = a < b
             let fixed = PDFSelection(document:doc)
+            var fixedParts: [(page: PDFPage, rect: CGRect)] = []
             var text = [String]()
             let endRows = VisualRows(end)
             guard endRows.isUsable else { return nil }
@@ -661,22 +902,29 @@ final class StudyPDF: PDFView {
                 guard rows.isUsable else { return nil }
                 let begin = index == a ? anchor : rows.edge(start:forward)
                 var cursor: Int?
-                if let (piece, quote) = rows.select(begin, rows.edge(start:!forward),endpoint:&cursor) {
-                    fixed.add(piece)
-                    text.append(quote)
+                if let pick = rows.select(begin, rows.edge(start:!forward),endpoint:&cursor) {
+                    fixed.add(pick.selection)
+                    for r in pick.parts { fixedParts.append((page, r)) }
+                    text.append(pick.text)
                 }
             }
-            span = PageSpan(end:endRows,fixed:fixed,text:text.joined(separator:"\n"),forward:forward)
+            span = PageSpan(end:endRows,fixed:fixed,fixedParts:fixedParts,text:text.joined(separator:"\n"),forward:forward)
         }
         guard var cached = span else { return nil }
         let result = PDFSelection(document:doc)
         result.add(cached.fixed)
-        let piece = cached.end.select(cached.end.edge(start:cached.forward),target,endpoint:&cached.endpoint)
+        var parts = cached.fixedParts
+        let tailPick = cached.end.select(cached.end.edge(start:cached.forward),target,endpoint:&cached.endpoint)
         span = cached
-        if let piece = piece { result.add(piece.0) }
-        let tail = piece?.1 ?? ""
+        if let pick = tailPick {
+            result.add(pick.selection)
+            let tailParts = pick.parts.map { (end, $0) }
+            parts = cached.forward ? parts + tailParts : tailParts + parts
+        }
+        let tail = tailPick?.text ?? ""
         let quotes = cached.forward ? [cached.text,tail] : [tail,cached.text]
-        return (result,quotes.filter{!$0.isEmpty}.joined(separator:"\n"))
+        let joined = quotes.filter{!$0.isEmpty}.joined(separator:"\n")
+        return joined.isEmpty ? nil : (result, joined, parts)
     }
     private func dragMarked(_ pos:CGPoint,finish:Bool,event:NSEvent?=nil){
         guard let (p,pt,start,id)=markStart else{return}
@@ -690,14 +938,21 @@ final class StudyPDF: PDFView {
         if moved,let end=page(for:pos,nearest:true) {
             let target=convert(pos,to:end)
             // Compute on the same page immediately. Only throttle expensive cross-page updates.
-            let selection:PDFSelection?
+            var selection: PDFSelection?
             var quote: String?
+            var parts: [(page: PDFPage, rect: CGRect)] = []
             if p === end, let rows = visualRows, rows.page === p, rows.contains(pt) {
-                let visual = rows.select(pt, target, endpoint: &dragRow)
-                selection = visual?.0
-                quote = visual?.1
+                if let pick = rows.select(pt, target, endpoint: &dragRow) {
+                    selection = pick.selection
+                    quote = pick.text
+                    parts = pick.parts.map { (p, $0) }
+                }
             } else if p === end {
-                selection=p.selection(from:pt,to:target)
+                if let native = p.selection(from:pt,to:target) {
+                    selection = native
+                    quote = native.string
+                    parts = normalizedParts(native)
+                }
             } else {
                 let now=CFAbsoluteTimeGetCurrent()
                 if finish || now-lastCrossPageTime>=0.016 {
@@ -706,8 +961,11 @@ final class StudyPDF: PDFView {
                        let pick=acrossPages(from:rows,at:pt,to:end,at:target) {
                         selection=pick.0
                         quote=pick.1
-                    } else {
-                        selection=document?.selection(from:p,at:pt,to:end,at:target)
+                        parts=pick.2
+                    } else if let native=document?.selection(from:p,at:pt,to:end,at:target) {
+                        selection=native
+                        quote=native.string
+                        parts=normalizedParts(native)
                     }
                 } else {
                     return
@@ -715,15 +973,8 @@ final class StudyPDF: PDFView {
             }
             if let selection=selection,
                !(quote ?? selection.string ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
-                let changed = currentSelection == nil || (quote ?? selection.string) != selectedText || selection.bounds(for:end) != currentSelection?.bounds(for:end)
-                if changed {
-                    suppressSelection=true
-                    setCurrentSelection(selection,animate:false)
-                    visualSelection = quote == nil ? nil : currentSelection
-                    visualText = quote
-                    suppressSelection=false
-                }
-            } else if currentSelection != nil {
+                applySelection(selection, text: quote, parts: parts, emit: false)
+            } else if model != nil, (finish || (p === end && hypot(target.x - pt.x, target.y - pt.y) < 4)) {
                 clearSelectionSilently()
             }
         }
@@ -758,6 +1009,7 @@ final class StudyPDF: PDFView {
     var selecting: DispatchWorkItem?
     var startBox: CGPoint?
     var boxPage: PDFPage?
+    private var boxPageRect: (page: PDFPage, rect: CGRect)?
     var boxLayer = CAShapeLayer()
     private let pulseLayer = CAShapeLayer()
     private var pulseWork: DispatchWorkItem?
@@ -815,17 +1067,41 @@ final class StudyPDF: PDFView {
         pageShadowsEnabled=true
         pageBreakMargins=NSEdgeInsets(top:14,left:16,bottom:14,right:16)
         wantsLayer=true
-        boxLayer.fillColor=NSColor.systemYellow.withAlphaComponent(0.26).cgColor
-        boxLayer.strokeColor=NSColor.systemOrange.cgColor
+        boxLayer.fillColor=NSColor(calibratedRed:0.0,green:0.44,blue:0.89,alpha:0.14).cgColor
+        boxLayer.strokeColor=NSColor(calibratedRed:0.0,green:0.44,blue:0.89,alpha:0.88).cgColor
+        boxLayer.lineWidth=1.6
+        boxLayer.lineDashPattern=[5,3]
+        boxLayer.zPosition=12
+        boxLayer.actions=["path":NSNull(),"hidden":NSNull(),"bounds":NSNull(),"position":NSNull()]
         layer?.addSublayer(boxLayer)
+        selectionLayer.fillColor=NSColor(srgbRed:0.0,green:0.48,blue:1.0,alpha:0.22).cgColor
+        selectionLayer.zPosition=10
+        selectionLayer.actions=["path":NSNull(),"hidden":NSNull(),"bounds":NSNull(),"position":NSNull()]
+        layer?.addSublayer(selectionLayer)
         pulseLayer.fillColor=NSColor.systemYellow.withAlphaComponent(0.20).cgColor
         pulseLayer.strokeColor=NSColor(calibratedRed:0.86,green:0.59,blue:0.09,alpha:0.95).cgColor
         pulseLayer.lineWidth=2.2
-        pulseLayer.zPosition=850
+        pulseLayer.zPosition=15
         pulseLayer.opacity=0
         layer?.addSublayer(pulseLayer)
+        configureScrollBars()
+        ensureOverlayLayerOrder()
+    }
+    private func configureScrollBars(){
+        guard let sc=scroll else{ return }
+        // Keep bottom horizontal scrollbar completely invisible and non-interactive
+        // even if PDFKit flips hasHorizontalScroller back during tile/reflectScrolledClipView;
+        // trackpad horizontal panning and programmatic scrolling remain unaffected.
+        if !(sc.horizontalScroller is HiddenScroller) {
+            let hidden = HiddenScroller()
+            hidden.alphaValue = 0
+            sc.horizontalScroller = hidden
+        }
+        if sc.hasHorizontalScroller { sc.hasHorizontalScroller=false }
+        if sc.scrollerStyle != .overlay { sc.scrollerStyle = .overlay }
     }
     func flashTarget(_ rectInView:CGRect){
+        ensureOverlayLayerOrder()
         pulseWork?.cancel()
         pulseLayer.removeAllAnimations()
         let target=rectInView.insetBy(dx:-5,dy:-4)
@@ -846,31 +1122,186 @@ final class StudyPDF: PDFView {
     func observe(){
         let center=NotificationCenter.default
         for name in [Notification.Name.PDFViewPageChanged,.PDFViewScaleChanged,.PDFViewChangedHistory] {
-            watch.append(center.addObserver(forName:name,object:self,queue:.main){[weak self] _ in self?.queue()})
+            watch.append(center.addObserver(forName:name,object:self,queue:.main){[weak self] _ in self?.viewportChanged()})
         }
         if let clip=scroll?.contentView{
             clip.postsBoundsChangedNotifications=true
-            watch.append(center.addObserver(forName:NSView.boundsDidChangeNotification,object:clip,queue:.main){[weak self] _ in self?.queue()})
+            watch.append(center.addObserver(forName:NSView.boundsDidChangeNotification,object:clip,queue:.main){[weak self] _ in self?.viewportChanged()})
         }
-        watch.append(center.addObserver(forName:.PDFViewSelectionChanged,object:self,queue:.main){[weak self] _ in self?.queueSelection()})
+        watch.append(center.addObserver(forName:.PDFViewSelectionChanged,object:self,queue:.main){[weak self] _ in self?.nativeSelectionChanged()})
+    }
+    private func viewportChanged(){
+        configureScrollBars()
+        syncSelectionLayer()
+        queue()
+    }
+    private func round2(_ v:CGFloat)->Int { Int((v*100).rounded()) }
+    private func markSignature(_ mark:Dict)->String {
+        var s = mark["quote"] as? String ?? ""
+        for p in mark["parts"] as? [Dict] ?? [] {
+            let num = p["num"] as? Int ?? 0
+            s += "|\(num):\(round2(scalar(p["x"]) ?? 0)),\(round2(scalar(p["y"]) ?? 0)),\(round2(scalar(p["w"]) ?? 0)),\(round2(scalar(p["h"]) ?? 0))"
+        }
+        return s
+    }
+    // Drop the visual model and its overlay without touching PDFKit state.
+    private func clearModelOnly(){
+        model=nil
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        selectionLayer.path=nil
+        CATransaction.commit()
+    }
+    private func ensureOverlayLayerOrder(){
+        guard let root=layer else{ return }
+        let scale=window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let scrollLayer=scroll?.layer
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for overlay in [selectionLayer, boxLayer, pulseLayer] {
+            overlay.contentsScale=scale
+            if overlay.frame != bounds { overlay.frame=bounds }
+            if overlay.superlayer !== root { root.addSublayer(overlay) }
+            if let scrollLayer, let layers=root.sublayers,
+               let idx=layers.firstIndex(of: overlay),
+               let sIdx=layers.firstIndex(of: scrollLayer),
+               idx < sIdx {
+                overlay.removeFromSuperlayer()
+                root.addSublayer(overlay)
+            }
+        }
+        if let bl=bubble.layer, bl.zPosition < 50 { bl.zPosition=50 }
+    }
+    override func viewDidMoveToWindow(){
+        super.viewDidMoveToWindow()
+        configureScrollBars()
+        ensureOverlayLayerOrder()
+        syncSelectionLayer()
+    }
+    override func layout(){
+        super.layout()
+        configureScrollBars()
+        ensureOverlayLayerOrder()
+        syncSelectionLayer()
+    }
+    private func syncBoxLayer(){
+        ensureOverlayLayerOrder()
+        guard startBox == nil else { return }
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard let (page, rect) = boxPageRect, !isHidden, targetScale == nil else {
+            if boxPageRect == nil { boxLayer.path = nil }
+            return
+        }
+        let viewRect = convert(rect, from: page).intersection(bounds)
+        if !viewRect.isNull, viewRect.width > 1, viewRect.height > 1 {
+            boxLayer.path = CGPath(roundedRect: viewRect, cornerWidth: 3, cornerHeight: 3, transform: nil)
+        } else {
+            boxLayer.path = nil
+        }
+    }
+    private func syncSelectionLayer(){
+        ensureOverlayLayerOrder()
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        if let model=model, !isHidden, targetScale == nil, !model.parts.isEmpty {
+            let path=CGMutablePath()
+            for (page,r) in model.parts {
+                let viewRect=convert(r,from:page)
+                guard viewRect.width>0.1, viewRect.height>0.1, viewRect.minX.isFinite, viewRect.minY.isFinite else { continue }
+                let clipped=viewRect.intersection(bounds)
+                guard !clipped.isNull, clipped.width>0.1, clipped.height>0.1 else { continue }
+                let radius=min(2.4,min(clipped.width,clipped.height)*0.16)
+                path.addRoundedRect(in:clipped,cornerWidth:radius,cornerHeight:radius)
+            }
+            selectionLayer.path=path.isEmpty ? nil : path
+        } else {
+            selectionLayer.path=nil
+        }
+        CATransaction.commit()
+        syncBoxLayer()
+    }
+    // Single entry point for every visual selection update. Drag frames,
+    // double/triple clicks, find-owned clears and atomic commits all land here,
+    // bumping a monotonic revision so stale debounced callbacks are discarded.
+    private func applySelection(_ selection: PDFSelection?, text: String?, parts: [(page: PDFPage, rect: CGRect)], emit: Bool){
+        selecting?.cancel();selecting=nil
+        var finalParts=parts
+        if finalParts.isEmpty, let selection=selection { finalParts=normalizedParts(selection) }
+        let rawText=text ?? selection?.string ?? ""
+        let clean=rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let selection=selection, !clean.isEmpty, !finalParts.isEmpty else {
+            if model != nil {
+                selectionRevision += 1
+                model=nil
+                syncSelectionLayer()
+            }
+            if emit { emitSelectionNow() }
+            return
+        }
+        let dicts:[Dict]=finalParts.map{["num":pageNo($0.page),"x":$0.rect.minX,"y":$0.rect.minY,"w":$0.rect.width,"h":$0.rect.height]}
+        let sig=markSignature(["quote":text ?? selection.string ?? "","parts":dicts])
+        if !emit, model?.signature == sig { return }
+        selectionRevision += 1
+        findSelectionActive=false
+        selection.color=NSColor.clear
+        model=SelectionModel(selection:selection,text:text,parts:finalParts,signature:sig)
+        if super.currentSelection != nil {
+            suppressNativeClear=true
+            super.clearSelection()
+            suppressNativeClear=false
+        }
+        syncSelectionLayer()
+        if emit { emitSelectionNow() }
+    }
+    private func normalizedParts(_ selection: PDFSelection) -> [(page: PDFPage, rect: CGRect)] {
+        var order=[PDFPage]()
+        var byPage=[ObjectIdentifier:[CGRect]]()
+        for line in selection.selectionsByLine() {
+            for p in line.pages {
+                let r=line.bounds(for:p)
+                guard r.width>0.01, r.height>0.01, r.width.isFinite, r.height.isFinite else{continue}
+                let key=ObjectIdentifier(p)
+                if byPage[key] == nil { order.append(p); byPage[key]=[] }
+                byPage[key]!.append(r)
+            }
+        }
+        var out=[(page: PDFPage, rect: CGRect)]()
+        for p in order {
+            for r in normalizeLineRects(byPage[ObjectIdentifier(p)] ?? []) { out.append((p,r)) }
+        }
+        return out
+    }
+    func normalizeLineRects(_ rects:[CGRect])->[CGRect]{
+        bandRects(mergeLineRects(rects))
     }
     private func clearSelectionSilently(){
         selecting?.cancel();selecting=nil
-        visualSelection=nil;visualText=nil
+        selectionRevision += 1
+        findSelectionActive=false
         selectionEmitted=false
-        suppressSelection=true
-        clearSelection()
-        suppressSelection=false
+        lastEmittedSignature=""
+        model=nil
+        if super.currentSelection != nil {
+            suppressNativeClear=true
+            super.clearSelection()
+            suppressNativeClear=false
+        }
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        selectionLayer.path=nil
+        CATransaction.commit()
     }
     func emitSelectionNow(){
         selecting?.cancel();selecting=nil
         guard !isHidden else{return}
         if ["box","textbox","erase","ink"].contains(styleMode) || styleMode.hasPrefix("symbol-") {return}
         if let selection=selectedMark() {
+            let sig=markSignature(selection)
+            if selectionEmitted && sig == lastEmittedSignature { return }
             selectionEmitted=true
+            lastEmittedSignature=sig
             handle("selection",selection)
         } else if selectionEmitted {
             selectionEmitted=false
+            lastEmittedSignature=""
             handle("cancel")
         }
     }
@@ -880,6 +1311,7 @@ final class StudyPDF: PDFView {
         if let selection=selectedMark() {
             selecting?.cancel();selecting=nil
             selectionEmitted=true
+            lastEmittedSignature=markSignature(selection)
             handle("selection",selection)
         }
     }
@@ -891,20 +1323,35 @@ final class StudyPDF: PDFView {
             emitSelectionNow()
         }
     }
-    func queueSelection(){
-        if suppressSelection {return}
-        selectionEmitted=false
+    private func nativeSelectionChanged(){
+        guard !suppressNativeClear else{return}
+        if model != nil {
+            // Only a non-empty PDFKit selection means the native path took over.
+            if let native=super.currentSelection,
+               !(native.string ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+                clearModelOnly()
+                selectionRevision += 1
+            } else {
+                return
+            }
+        }
+        if findSelectionActive { return }
+        scheduleNativeEmit()
+    }
+    private func scheduleNativeEmit(){
         selecting?.cancel();selecting=nil
+        selectionEmitted=false
         if selectingMark {return}
         let dragging = NSEvent.pressedMouseButtons & 1 != 0
         if dragging && !bubble.isHidden { bubble.isHidden=true }
+        let rev=selectionRevision
         let next=DispatchWorkItem{[weak self] in
-            guard let self=self, !self.isHidden else{return}
+            guard let self=self, !self.isHidden, self.selectionRevision == rev else{return}
             if ["box","textbox","erase","ink"].contains(self.styleMode) || self.styleMode.hasPrefix("symbol-") {return}
             if self.selectingMark {return}
             if NSEvent.pressedMouseButtons & 1 != 0 {
                 if !self.bubble.isHidden { self.bubble.isHidden=true }
-                self.queueSelection()
+                self.scheduleNativeEmit()
                 return
             }
             self.emitSelectionNow()
@@ -913,17 +1360,21 @@ final class StudyPDF: PDFView {
         DispatchQueue.main.asyncAfter(deadline:.now()+(dragging ? 0.04:0.008),execute:next)
     }
     func closeDoc(){
-        visualRows=nil;visualSelection=nil;visualText=nil
+        visualRows=nil
+        model=nil;selectionRevision += 1;findSelectionActive=false;lastEmittedSignature=""
         commitInlineEdit()
         cancelTextDrag();cancelGesture();symbolCenters.removeAll()
         for view in inkPreviews.values {view.removeFromSuperview()};inkPreviews.removeAll()
         endPreview(commit:false);bubble.isHidden=true
         pending?.cancel();selecting?.cancel();selecting=nil
-        selectionEmitted=false;suppressSelection=false;lastCrossPageTime=0
+        selectionEmitted=false;lastCrossPageTime=0
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        selectionLayer.path=nil
+        CATransaction.commit()
         watch.forEach{NotificationCenter.default.removeObserver($0)}
         watch=[];targets=[];searchMatches=[];searchIndex = -1;searchTerm="";highlightedSelections=nil
         pulseWork?.cancel();pulseWork=nil;pulseLayer.removeAllAnimations();pulseLayer.path=nil;pulseLayer.opacity=0
-        startBox=nil;boxPage=nil;boxLayer.path=nil
+        startBox=nil;boxPage=nil;boxPageRect=nil;boxLayer.path=nil
         clozeMode=false;revealedClozeIDs.removeAll();jumpStack.removeAll()
         regions=[];docID="";concealed=false;isHidden=true;document=nil
     }
@@ -943,6 +1394,8 @@ final class StudyPDF: PDFView {
     func setMode(_ mode:String){
         displayMode = mode=="single" ? .singlePage : (mode=="two" ? .twoUpContinuous : .singlePageContinuous)
         layoutDocumentView()
+        configureScrollBars()
+        syncSelectionLayer()
     }
     func place(_ m:Dict){
         guard let parent=superview, let width=scalar(m["w"]),let height=scalar(m["h"]) else{return}
@@ -955,6 +1408,7 @@ final class StudyPDF: PDFView {
                 fit(fitMode)
                 locate(saved)
             }
+            syncSelectionLayer()
         }
     }
     func fit(_ mode:String){
@@ -967,6 +1421,8 @@ final class StudyPDF: PDFView {
         if mode=="width" {scaleFactor=width}
         if mode=="page" {scaleFactor=min(width,(bounds.height-26)/max(1,h))}
         layoutDocumentView()
+        configureScrollBars()
+        syncSelectionLayer()
     }
     // Keep the document point under the cursor fixed, including horizontal scroll.
     func zoom(_ value:CGFloat,at pivot:CGPoint?=nil){
@@ -976,6 +1432,8 @@ final class StudyPDF: PDFView {
         let loc=convert(p,to:page)
         scaleFactor=max(0.2,min(32,value));layoutDocumentView()
         move(convert(loc,from:page),to:p)
+        configureScrollBars()
+        syncSelectionLayer()
     }
     // One raster of the visible spread per gesture. Keep PDFKit at its original
     // scale during the burst, then perform one anchored vector layout.
@@ -1004,6 +1462,8 @@ final class StudyPDF: PDFView {
         guard let dl=dv.layer else{ zoom(next,at:point); return }
         if targetScale==nil {
             bubble.isHidden=true
+            selectionLayer.isHidden=true
+            boxLayer.isHidden=true
             originalScale=scaleFactor
             pivot=point
             pivotDoc=dv.convert(point, from:self)
@@ -1040,6 +1500,9 @@ final class StudyPDF: PDFView {
             CATransaction.begin();CATransaction.setDisableActions(true)
             resetDocLayer()
             CATransaction.commit()
+            selectionLayer.isHidden=false
+            boxLayer.isHidden=false
+            syncSelectionLayer()
             return
         }
         targetScale=nil
@@ -1048,6 +1511,9 @@ final class StudyPDF: PDFView {
         resetDocLayer()
         if commit { zoom(scale, at:pivot) }
         CATransaction.commit()
+        selectionLayer.isHidden=false
+        boxLayer.isHidden=false
+        syncSelectionLayer()
         if commit { queue() }
     }
     func scrollBy(dx:CGFloat=0, dy:CGFloat=0)->Bool {
@@ -1061,6 +1527,8 @@ final class StudyPDF: PDFView {
         guard abs(clamped.x-old.x) > 0.5 || abs(clamped.y-old.y) > 0.5 else { return false }
         content.scroll(to:clamped)
         scroll?.reflectScrolledClipView(content)
+        configureScrollBars()
+        syncSelectionLayer()
         queue()
         return true
     }
@@ -1143,6 +1611,7 @@ final class StudyPDF: PDFView {
             y:targetRect.minY + relY * targetRect.height
         )
         move(anchor, to:viewCenter)
+        syncSelectionLayer()
         queue()
         return true
     }
@@ -1153,6 +1622,8 @@ final class StudyPDF: PDFView {
         rect.origin.x += a.x-b.x;rect.origin.y += a.y-b.y
         content.scroll(to:content.constrainBoundsRect(rect).origin)
         scroll?.reflectScrolledClipView(content)
+        configureScrollBars()
+        syncSelectionLayer()
     }
     func state()->Dict {
         guard let p=currentPage else{return [:]}
@@ -1215,6 +1686,7 @@ final class StudyPDF: PDFView {
         bubble.needsDisplay=true
         switch theme {
         case "sepia":
+            selectionLayer.fillColor=NSColor(srgbRed:0.0,green:0.45,blue:0.92,alpha:0.22).cgColor
             backgroundColor=NSColor(calibratedRed:0.898,green:0.867,blue:0.796,alpha:1)
             if let cv=scroll?.contentView, let f=CIFilter(name:"CIColorMatrix") {
                 cv.wantsLayer=true
@@ -1225,6 +1697,7 @@ final class StudyPDF: PDFView {
                 cv.contentFilters=[f]
             }
         case "dark":
+            selectionLayer.fillColor=NSColor(srgbRed:0.26,green:0.58,blue:1.0,alpha:0.30).cgColor
             backgroundColor=NSColor(calibratedRed:0.078,green:0.078,blue:0.086,alpha:1)
             if let cv=scroll?.contentView,
                let inv=CIFilter(name:"CIColorInvert"),
@@ -1241,6 +1714,7 @@ final class StudyPDF: PDFView {
                 cv.contentFilters=[inv,hue,mat]
             }
         default:
+            selectionLayer.fillColor=NSColor(srgbRed:0.0,green:0.48,blue:1.0,alpha:0.22).cgColor
             backgroundColor=NSColor(calibratedRed:0.902,green:0.910,blue:0.925,alpha:1)
             scroll?.contentView.contentFilters=[]
         }
@@ -1331,34 +1805,40 @@ final class StudyPDF: PDFView {
         let y=scalar(pos["top"]) ?? 0
         let x=scalar(pos["left"]) ?? 0
         move(CGPoint(x:b.minX+x*b.width,y:b.maxY-y*b.height),to:CGPoint(x:bounds.minX,y:bounds.maxY))
+        syncSelectionLayer()
     }
     func selectedMark() -> Dict? {
         guard let selection=currentSelection,let quote=selectedText,!quote.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else{return nil}
-        var byPage:[Int:[CGRect]]=[:]
-        var pageOrder:[Int]=[]
-        for line in selection.selectionsByLine() {
-            for p in line.pages {
-                let r=line.bounds(for:p)
-                if r.width>0 && r.height>0 && r.width.isFinite && r.height.isFinite{
-                    let num=pageNo(p)
-                    if byPage[num] == nil { pageOrder.append(num) }
-                    byPage[num,default:[]].append(r)
-                }
-            }
-        }
         var parts:[Dict]=[]
-        for num in pageOrder {
-            for r in mergeLineRects(byPage[num] ?? []) {
-                parts.append(["num":num,"x":r.minX,"y":r.minY,"w":r.width,"h":r.height])
+        if let model=model {
+            for (p,r) in model.parts {
+                parts.append(["num":pageNo(p),"x":r.minX,"y":r.minY,"w":r.width,"h":r.height])
+            }
+        } else {
+            for (p,r) in normalizedParts(selection) {
+                parts.append(["num":pageNo(p),"x":r.minX,"y":r.minY,"w":r.width,"h":r.height])
             }
         }
         guard let n=parts.first?["num"] as? Int else{return nil}
-        return ["num":n,"quote":String(quote.prefix(2500)),"parts":parts,"label":"第 \(n) 页"]
+        return ["num":n,"quote":String(quote.prefix(2500)),"parts":parts,"label":"第 \(n) 页","geom":2]
     }
     // Merge fragmented same-line rects (e.g. LaTeX math superscripts/subscripts)
     // into smooth line bands without fusing distinct adjacent text lines.
     func mergeLineRects(_ rects:[CGRect])->[CGRect]{
         guard rects.count > 1 else { return rects }
+        func isMathScript(_ aMinY:CGFloat,_ aMaxY:CGFloat,_ aW:CGFloat,_ bMinY:CGFloat,_ bMaxY:CGFloat,_ bW:CGFloat,_ gapX:CGFloat)->Bool{
+            let aH=max(1,aMaxY-aMinY), bH=max(1,bMaxY-bMinY)
+            let minH=min(aH,bH), maxH=max(aH,bH)
+            let overlapY=min(aMaxY,bMaxY)-max(aMinY,bMinY)
+            let unionH=max(aMaxY,bMaxY)-min(aMinY,bMinY)
+            let smallW = aH <= bH ? aW : bW
+            return minH <= maxH*0.78
+                && unionH <= maxH*1.38
+                && (overlapY > 0 || -overlapY <= max(2.0, minH*0.15))
+                && (overlapY >= minH*0.25 || smallW <= maxH*2.5)
+                && gapX <= maxH*1.15
+                && abs((aMinY+aMaxY)*0.5 - (bMinY+bMaxY)*0.5) <= maxH*0.68
+        }
         // Seed lines by largest area first so baseline runs establish core height
         // before small superscript/subscript glyph fragments attach.
         let seeded=rects.sorted {
@@ -1376,12 +1856,8 @@ final class StudyPDF: PDFView {
                 let overlapY=min(line.coreMaxY,r.maxY)-max(line.coreMinY,r.minY)
                 let gapX=max(0,max(r.minX-line.bounds.maxX,line.bounds.minX-r.maxX))
                 if gapX > maxH*3.5 { continue }
-                let coreMid=(line.coreMinY+line.coreMaxY)*0.5
                 let sameBand = overlapY >= minH*0.38
-                let isScript = minH <= maxH*0.88
-                    && (overlapY > 0 || -overlapY <= max(2.4, minH*0.22))
-                    && gapX <= maxH*1.15
-                    && abs(r.midY - coreMid) < coreH*0.84
+                let isScript = isMathScript(line.coreMinY,line.coreMaxY,line.bounds.width,r.minY,r.maxY,r.width,gapX)
                 if sameBand || isScript {
                     let score = overlapY - gapX*0.1
                     if score > bestScore { bestScore=score; bestIdx=idx }
@@ -1412,10 +1888,7 @@ final class StudyPDF: PDFView {
                     let gapX=max(0,max(b.minX-a.maxX,a.minX-b.maxX))
                     if gapX > maxH*3.5 { continue }
                     let sameBand = overlapY >= minH*0.38
-                    let isScript = minH <= maxH*0.88
-                        && (overlapY > 0 || -overlapY <= max(2.4, minH*0.22))
-                        && gapX <= maxH*1.15
-                        && abs(a.midY - b.midY) < maxH*0.82
+                    let isScript = isMathScript(a.minY,a.maxY,a.width,b.minY,b.maxY,b.width,gapX)
                     if sameBand || isScript {
                         merged[i]=a.union(b)
                         merged.remove(at:j)
@@ -1463,7 +1936,7 @@ final class StudyPDF: PDFView {
     func beginInlineEdit(id:String){
         commitInlineEdit()
         guard !concealed,let (page,a,_) = regions.last(where:{$0.2==id && $0.1.type=="FreeText" && symbolCenters[id]==nil}) else{return}
-        bubble.isHidden=true;clearSelection()
+        bubble.isHidden=true;clearSelectionSilently()
         a.shouldDisplay=false
         editingBox=EditingBox(id:id,page:page,annotation:a,box:a.bounds)
         let viewFrame=convert(a.bounds,from:page)
@@ -1571,7 +2044,7 @@ final class StudyPDF: PDFView {
         let resizing = !isSymbol && resizeZone.contains(point)
         let delta=CGPoint(x:loc.x-a.bounds.minX,y:loc.y-a.bounds.minY)
         textDrag=TextDrag(id:id,annotation:a,start:point,offset:delta,originBox:a.bounds,resizing:resizing,target:p,box:a.bounds)
-        bubble.isHidden=true;clearSelection();return true
+        bubble.isHidden=true;clearSelectionSilently();return true
     }
     func updateTextDrag(_ point:CGPoint) {
         guard var drag=textDrag,let page=drag.resizing ? drag.target : page(for:point,nearest:true) else{return}
@@ -1621,7 +2094,13 @@ final class StudyPDF: PDFView {
     }
     func beginBoxSelection(at pos:CGPoint)->Bool {
         guard let page=page(for:pos,nearest:false) else{return false}
-        clearSelection();startBox=pos;boxPage=page;boxLayer.path=nil
+        bubble.isHidden=true
+        clearSelectionSilently()
+        ensureOverlayLayerOrder()
+        startBox=pos;boxPage=page;boxPageRect=nil
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        boxLayer.path=nil
+        CATransaction.commit()
         return true
     }
     private static func smoothInkPath(_ pts:[CGPoint])->NSBezierPath {
@@ -1675,6 +2154,11 @@ final class StudyPDF: PDFView {
             if styleMode=="select", page.annotations.contains(where:{$0.type=="Link" && $0.bounds.contains(point) && ($0.destination != nil || $0.action is PDFActionGoTo)}) {
                 pushJumpOrigin()
             }
+            if model != nil {
+                let wasEmitted=selectionEmitted
+                clearSelectionSilently()
+                if wasEmitted { handle("cancel") }
+            }
         }
         super.mouseDown(with:event)
     }
@@ -1705,8 +2189,11 @@ final class StudyPDF: PDFView {
             return
         }
         guard startBox != nil else {super.mouseDragged(with:e);return}
+        ensureOverlayLayerOrder()
         let r=box(convert(e.locationInWindow,from:nil))
-        if !r.isEmpty {boxLayer.path=CGPath(rect:r,transform:nil)}
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        boxLayer.path = r.isEmpty ? nil : CGPath(roundedRect:r,cornerWidth:3,cornerHeight:3,transform:nil)
+        CATransaction.commit()
     }
     override func mouseUp(with e:NSEvent){
         let pos=convert(e.locationInWindow,from:nil)
@@ -1732,8 +2219,9 @@ final class StudyPDF: PDFView {
         guard let p=boxPage,startBox != nil else{super.mouseUp(with:e);return}
         let r=box(convert(e.locationInWindow,from:nil))
         startBox=nil;boxPage=nil
-        guard r.width>3 && r.height>3 else{boxLayer.path=nil;return}
-        boxLayer.path=CGPath(rect:r,transform:nil)
+        guard r.width>3 && r.height>3 else{boxPageRect=nil;boxLayer.path=nil;return}
+        boxPageRect=(p,convert(r,to:p))
+        syncBoxLayer()
         let b=convert(p.bounds(for:displayBox),from:p)
         let a:Dict=["x":(r.minX-b.minX)/b.width,"y":(b.maxY-r.maxY)/b.height,"w":r.width/b.width,"h":r.height/b.height]
         let n=pageNo(p)
@@ -1851,6 +2339,8 @@ final class StudyPDF: PDFView {
                 bar.setCustomSpacing(6,after:inkButtons.last!)
             }
         }
+        bar.wantsLayer=true
+        bar.layer?.zPosition=50
         bar.isHidden=true;addSubview(bar);return bar
     }()
     @objc private func pick(_ b:NSButton){handle("pick",["action":b.identifier!.rawValue])}
@@ -1924,10 +2414,23 @@ final class StudyPDF: PDFView {
     }
     func render(_ notes:[Dict],append:Bool=false,extraDirty:CGRect = .null){
         var dirty=extraDirty
-        if !append {selectingMark=false;markStart=nil;span=nil;boxLayer.path=nil;symbolCenters.removeAll();cancelTextDrag();for (p,a,_) in regions{p.removeAnnotation(a)};regions=[]}
+        if !append {selectingMark=false;markStart=nil;span=nil;boxPageRect=nil;boxLayer.path=nil;symbolCenters.removeAll();cancelTextDrag();for (p,a,_) in regions{p.removeAnnotation(a)};regions=[]}
         let colors=inkColors
+        var legacyRows=[Int:VisualRows]()
         for n in notes.reversed() {
             guard n["style"] as? String != "none",let uid=n["id"] as? String else {continue}
+            // Appending the same note id again is an idempotent replacement:
+            // drop its previous annotations first, then add the full new set
+            // so multi-part notes never clip or duplicate their own siblings.
+            if append {
+                for j in self.regions.indices.reversed() {
+                    let (page,old,oldID)=self.regions[j]
+                    guard oldID == uid else {continue}
+                    dirty=dirty.union(self.dirtyViewRect(for:old,on:page))
+                    page.removeAnnotation(old)
+                    self.regions.remove(at:j)
+                }
+            }
             let rawParts=n["parts"] as? [Dict] ?? [n]
             let style=n["style"] as? String ?? "highlight"
             let isTextMarkup = style != "ink" && style != "symbol" && !(n["symbol"]==nil && n["frame"] is Dict && n["text"] is String)
@@ -1947,13 +2450,18 @@ final class StudyPDF: PDFView {
                 let kind:PDFAnnotationSubtype=style=="underline" ? .underline : style=="strike" ? .strikeOut : .highlight
                 let colorIdx=max(0,min(colors.count-1,n["color"] as? Int ?? 0))
                 let color=colors[colorIdx]
+                let geomFinal = (n["geom"] as? Int ?? 0) >= 2
                 let applyMarkup:(PDFPage,CGRect,Bool)->Void = { p, rawArea, isBox in
-                    var area=rawArea
+                    let area=rawArea
                     if kind == .highlight {
-                        if !isBox { area=area.insetBy(dx:0,dy:min(area.height*0.12,2.7)) }
+                        // `area` is already the shared band geometry: for new notes
+                        // (geom >= 2) it is stored final, for legacy notes it was
+                        // normalised above. Never inset a second time here.
                         for j in self.regions.indices.reversed() {
-                            let (page,old,id)=self.regions[j]
-                            guard page===p,old.type=="Highlight",old.bounds.intersects(area) else{continue}
+                            let (page,old,oldID)=self.regions[j]
+                            guard oldID != uid, page===p, old.type=="Highlight" else{continue}
+                            let overlap=old.bounds.intersection(area)
+                            guard overlap.width>0.01, overlap.height>0.01 else{continue}
                             if append { dirty=dirty.union(self.dirtyViewRect(for:old,on:page)) }
                             let oldSmooth=old as? SmoothHighlightAnnotation
                             let oldIsBox=oldSmooth?.isBox ?? false
@@ -1961,8 +2469,8 @@ final class StudyPDF: PDFView {
                             let pieces=self.subtract(area,from:old.bounds)
                             p.removeAnnotation(old);self.regions.remove(at:j)
                             for piece in pieces {
-                                let fragment=SmoothHighlightAnnotation(bounds:piece,uid:id,isBox:oldIsBox,colorIndex:oldColorIdx,owner:self)
-                                fragment.color=old.color;self.attach(p,fragment,id)
+                                let fragment=SmoothHighlightAnnotation(bounds:piece,uid:oldID,isBox:oldIsBox,colorIndex:oldColorIdx,owner:self)
+                                fragment.color=old.color;self.attach(p,fragment,oldID)
                                 if append { dirty=dirty.union(self.dirtyViewRect(for:fragment,on:p)) }
                             }
                         }
@@ -1976,7 +2484,32 @@ final class StudyPDF: PDFView {
                 }
                 for num in pageOrder {
                     guard let p=document?.page(at:num-1) else{continue}
-                    for area in mergeLineRects(byPage[num] ?? []) { applyMarkup(p,area,false) }
+                    let raw=byPage[num] ?? []
+                    let areas:[CGRect]
+                    if geomFinal {
+                        areas=raw
+                    } else {
+                        let rows:VisualRows
+                        if let cached=legacyRows[num] {
+                            rows=cached
+                        } else {
+                            rows=VisualRows(p)
+                            legacyRows[num]=rows
+                        }
+                        let merged=mergeLineRects(raw)
+                        if rows.isUsable {
+                            var snapped=[CGRect]()
+                            var allMatched=true
+                            for r in merged {
+                                if let band=rows.snapBand(for:r) { snapped.append(band) }
+                                else { allMatched=false; break }
+                            }
+                            areas=allMatched ? snapped : bandRects(merged)
+                        } else {
+                            areas=bandRects(merged)
+                        }
+                    }
+                    for area in areas { applyMarkup(p,area,false) }
                 }
                 for (p,area) in boxItems { applyMarkup(p,area,true) }
                 continue
@@ -2070,6 +2603,8 @@ final class StudyPDF: PDFView {
             locate(pos);render(m["notes"] as? [Dict] ?? [])
             applyPaperTheme(m["theme"] as? String ?? paperTheme)
             observe()
+            configureScrollBars()
+            ensureOverlayLayerOrder()
             var s=state();s["outline"]=outline(file.outlineRoot);s["locations"]=locations();return s
         }
         guard document != nil,m["id"] as? String == docID else{return false}
@@ -2119,17 +2654,16 @@ final class StudyPDF: PDFView {
                     return true
                 }
             }
+            // Clear the live selection first (overlay, model, bubble) so the
+            // commit is atomic and no stale ghost can outlive the new note.
+            if m["clear"] as? Bool == true {
+                bubble.isHidden=true;boxPageRect=nil;boxLayer.path=nil;clearSelectionSilently()
+            }
             if let note=m["note"] as? Dict {
                 render([note],append:true,extraDirty:extraDirty)
-                if m["clear"] as? Bool == true {
-                    bubble.isHidden=true;boxLayer.path=nil;clearSelectionSilently()
-                }
                 return ["locations":locations(note["id"] as? String)]
             } else if !extraDirty.isNull {
                 invalidateViewRect(extraDirty)
-            }
-            if m["clear"] as? Bool == true {
-                bubble.isHidden=true;boxLayer.path=nil;clearSelectionSilently()
             }
             return true
         case "liveZoom":commitInlineEdit();previewZoom(scalar(m["scale"]) ?? 1,at:CGPoint(x:bounds.midX,y:bounds.midY));return true
@@ -2137,14 +2671,19 @@ final class StudyPDF: PDFView {
             concealed=m["hidden"] as? Bool ?? false
             for (_,a,_) in regions {a.shouldDisplay = !concealed}
             needsDisplay=true;return true
-        case "hide":isHidden=m["hide"] as? Bool ?? false
+        case "hide":
+            isHidden=m["hide"] as? Bool ?? false
+            syncSelectionLayer()
         case "close":closeDoc();return true
         case "geometry":place(m)
         case "fit":fit(value)
         case "mode":let p=state();setMode(value);fit(fitMode);locate(p)
         case "style":
             commitInlineEdit()
-            if value != styleMode {cancelGesture()}
+            if value != styleMode {
+                cancelGesture()
+                clearSelectionSilently()
+            }
             styleMode=value
             penColor=min(7,max(0,m["color"] as? Int ?? penColor))
             if let pw=scalar(m["penWidth"]) { penWidth=max(1,min(20,pw)) }
@@ -2233,12 +2772,11 @@ final class StudyPDF: PDFView {
                     move(CGPoint(x: b.midX, y: b.midY), to: CGPoint(x: bounds.midX, y: bounds.midY))
                 }
             }
-            selecting?.cancel();selecting=nil;selectionEmitted=false;bubble.isHidden=true
-            suppressSelection=true
+            selecting?.cancel();selecting=nil;selectionEmitted=false;lastEmittedSignature="";bubble.isHidden=true
+            findSelectionActive=true
             setCurrentSelection(result, animate: true)
-            suppressSelection=false
             var s=state();s["match"]=["index":searchIndex+1,"total":searchMatches.count];return s
-        case "clear":bubble.isHidden=true;boxLayer.path=nil;clearSelectionSilently();return true
+        case "clear":bubble.isHidden=true;boxPageRect=nil;boxLayer.path=nil;clearSelectionSilently();return true
         case "paint":cancelInlineEdit();endPreview();render(m["notes"] as? [Dict] ?? []);return ["locations":locations()]
         case "state":endPreview()
         default:throw fail("无法执行阅读操作")

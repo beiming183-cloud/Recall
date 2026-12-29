@@ -17,6 +17,7 @@ let store = root.appendingPathComponent("library.json")
 let progressFile=root.appendingPathComponent("progress.json")
 let books = root.appendingPathComponent("Books")
 let shots = root.appendingPathComponent("Shots")
+let notesDir = root.appendingPathComponent("Notes")
 let names = ["材料工程基础例题复习册.html","高级英语听力练习.html","高级英语听力题册.pdf"]
 func fail(_ msg:String)->NSError { NSError(domain:"Shelf",code:1,userInfo:[NSLocalizedDescriptionKey:msg]) }
 func digest(_ bytes:Data)->String { SHA256.hash(data:bytes).map{String(format:"%02x",$0)}.joined() }
@@ -194,6 +195,150 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
     lazy var offsets=(try? JSONSerialization.jsonObject(with:Data(contentsOf:res.appendingPathComponent("tracks.json")))) as? [String:[Int]] ?? [:]
     var dynamicTracks:[String:[String:[Int]]]=[:]
     var htmlCache=NSCache<NSString,NSString>()
+    var notePackHashes=[String:String]()
+    var htmlWatcher:DispatchSourceFileSystemObject?
+    var watchedDocID=""
+    var watchedFD:Int32 = -1
+    var watchedStamp=""
+    var watchDebounce:DispatchWorkItem?
+    private static let packInkNames=["黄色","绿色","蓝色","粉色","红色","橙色","紫色","青色"]
+    private func fileStamp(_ url:URL)->String {
+        guard let attrs=try? fm.attributesOfItem(atPath:url.path) else { return "" }
+        let mtime=(attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size=(attrs[.size] as? NSNumber)?.int64Value ?? 0
+        return "\(Int64(mtime * 1000)):\(size)"
+    }
+    func stopWatchingHTML(){
+        watchDebounce?.cancel();watchDebounce=nil
+        if let src=htmlWatcher { htmlWatcher=nil; src.cancel() }
+        else if watchedFD >= 0 { close(watchedFD); watchedFD = -1 }
+        watchedDocID="";watchedStamp=""
+    }
+    func watchHTML(id:String){
+        stopWatchingHTML()
+        guard !id.isEmpty, id != manifest[names[1]], let url=try? source(id) else { return }
+        watchedDocID=id
+        watchedStamp=fileStamp(url)
+        attachHTMLWatcher(id:id, url:url)
+    }
+    private func attachHTMLWatcher(id:String, url:URL){
+        guard watchedDocID == id else { return }
+        let fd=open(url.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        watchedFD=fd
+        let src=DispatchSource.makeFileSystemObjectSource(fileDescriptor:fd, eventMask:[.write,.rename,.delete,.attrib,.extend], queue:storage)
+        src.setEventHandler { [weak self] in
+            guard let self=self else { return }
+            let flags=src.data
+            let replaced=flags.contains(.delete) || flags.contains(.rename)
+            DispatchQueue.main.async {
+                guard self.watchedDocID == id else { return }
+                if replaced {
+                    if let cur=self.htmlWatcher { self.htmlWatcher=nil; cur.cancel() }
+                    DispatchQueue.main.asyncAfter(deadline:.now()+0.18) { [weak self] in
+                        guard let self=self, self.watchedDocID == id else { return }
+                        self.attachHTMLWatcher(id:id, url:url)
+                    }
+                }
+                self.watchDebounce?.cancel()
+                let work=DispatchWorkItem { [weak self] in
+                    guard let self=self, self.watchedDocID == id else { return }
+                    let stamp=self.fileStamp(url)
+                    guard !stamp.isEmpty, stamp != self.watchedStamp else { return }
+                    self.watchedStamp=stamp
+                    self.dynamicTracks.removeValue(forKey:id)
+                    self.htmlCache.removeAllObjects()
+                    self.emit("htmlChanged", ["doc": id])
+                }
+                self.watchDebounce=work
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.26, execute:work)
+            }
+        }
+        src.setCancelHandler {
+            close(fd)
+        }
+        htmlWatcher=src
+        src.resume()
+    }
+    func syncPerDocNotePacks(_ lib:Dict, onlyDocID:String?=nil){
+        guard let docs=lib["docs"] as? [Dict] else { return }
+        let notes=lib["notes"] as? [Dict] ?? []
+        try? fm.createDirectory(at:notesDir, withIntermediateDirectories:true)
+        var byDoc=[String:[Dict]]()
+        for n in notes {
+            if let did=n["doc"] as? String { byDoc[did, default:[]].append(n) }
+        }
+        let iso=ISO8601DateFormatter()
+        let nowISO=iso.string(from:Date())
+        for d in docs {
+            guard let id=d["id"] as? String, id.range(of:"^[a-f0-9]{64}$",options:.regularExpression) != nil else { continue }
+            if let target=onlyDocID, target != id { continue }
+            if d["removed"] != nil { continue }
+            let docNotes=byDoc[id] ?? []
+            let countOf:(String)->Int = { lv in docNotes.filter{ ($0["mastery"] as? String ?? "") == lv }.count }
+            let srcURL=books.appendingPathComponent(id)
+            let noteURL=notesDir.appendingPathComponent(id+".json")
+            let mappedNotes:[Dict]=docNotes.map { n in
+                let range=n["range"] as? Dict
+                let colorIdx=n["color"] as? Int ?? 0
+                let colorName=(0..<Self.packInkNames.count).contains(colorIdx) ? Self.packInkNames[colorIdx] : ""
+                let img=n["image"] as? String ?? ""
+                let imgPath = !img.isEmpty ? shots.appendingPathComponent(img).path : ""
+                let ts=(n["time"] as? NSNumber).map { iso.string(from:Date(timeIntervalSince1970:$0.doubleValue/1000.0)) } ?? ""
+                return [
+                    "id": n["id"] as? String ?? "",
+                    "doc": id,
+                    "label": n["label"] as? String ?? "",
+                    "page": n["num"] ?? NSNull(),
+                    "style": n["style"] as? String ?? "highlight",
+                    "color": colorName,
+                    "mastery": n["mastery"] as? String ?? "",
+                    "quote": n["quote"] as? String ?? "",
+                    "prefix": range?["prefix"] as? String ?? "",
+                    "suffix": range?["suffix"] as? String ?? "",
+                    "text": n["text"] as? String ?? "",
+                    "tags": n["tags"] as? [String] ?? [],
+                    "image": img,
+                    "imagePath": imgPath,
+                    "time": ts
+                ]
+            }
+            let updatedAt=(d["updatedAt"] as? NSNumber).map { iso.string(from:Date(timeIntervalSince1970:$0.doubleValue/1000.0)) } ?? ""
+            let body:Dict=[
+                "schema": "recall-ai-pack/v1",
+                "paths": [
+                    "source": srcURL.path,
+                    "notes": noteURL.path,
+                    "shotsDir": shots.path
+                ],
+                "document": [
+                    "id": id,
+                    "title": d["title"] as? String ?? "",
+                    "kind": d["kind"] as? String ?? "html",
+                    "course": d["course"] as? String ?? "",
+                    "tags": d["tags"] as? [String] ?? [],
+                    "fileHash": d["fileHash"] as? String ?? id,
+                    "updatedAt": updatedAt
+                ],
+                "summary": [
+                    "total": docNotes.count,
+                    "hard": countOf("hard"),
+                    "fuzzy": countOf("fuzzy"),
+                    "ok": countOf("ok"),
+                    "unmarked": countOf("")
+                ],
+                "notes": mappedNotes
+            ]
+            guard let sigData=try? JSONSerialization.data(withJSONObject:body, options:[.sortedKeys]) else { continue }
+            let h=digest(sigData)
+            if onlyDocID == nil && notePackHashes[id] == h && fm.fileExists(atPath:noteURL.path) { continue }
+            var full=body; full["exportedAt"]=nowISO
+            if let pretty=try? JSONSerialization.data(withJSONObject:full, options:[.prettyPrinted,.sortedKeys]) {
+                try? pretty.write(to:noteURL, options:.atomic)
+                notePackHashes[id]=h
+            }
+        }
+    }
     func emit(_ kind:String,_ value:Dict){
         web.callAsyncJavaScript("window.nativeAction?.(kind, data)",arguments:["kind":kind,"data":value],in:nil,in:.page,completionHandler:nil)
     }
@@ -359,6 +504,98 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
     var quitting=false
     var ready=false
     var pendingOpen=[URL]()
+    func replaceBookFile(id: String, url: URL, expectedKind: String, _ done: @escaping (Result<Dict, Error>) -> Void) {
+        let ext = url.pathExtension.lowercased()
+        if ext == "ppt" {
+            done(.failure(fail("暂不支持旧版二进制 .ppt 格式，请在 WPS 或 PowerPoint 中另存为 .pptx 或导出 PDF。")))
+            return
+        }
+        let wantPDF = expectedKind == "pdf"
+        let isPDFInput = ext == "pdf" || ext == "docx" || ext == "pptx"
+        if wantPDF != isPDFInput {
+            done(.failure(fail(wantPDF ? "当前文档为 PDF，请选择 PDF、DOCX 或 PPTX 文件替换。" : "当前文档为网页/文本，请选择 HTML、MD 或 TXT 文件替换。")))
+            return
+        }
+        let finishWrite: (Data, String) -> Void = { newBytes, newKind in
+            self.storage.async {
+                do {
+                    let dst = try source(id)
+                    let histDir = books.appendingPathComponent("history")
+                    var backupName = ""
+                    if fm.fileExists(atPath: dst.path) {
+                        try fm.createDirectory(at: histDir, withIntermediateDirectories: true)
+                        backupName = "\(id.prefix(12))-\(Int(Date().timeIntervalSince1970))"
+                        let backupURL = histDir.appendingPathComponent(backupName)
+                        try? fm.removeItem(at: backupURL)
+                        try fm.copyItem(at: dst, to: backupURL)
+                    }
+                    try newBytes.write(to: dst, options: .atomic)
+                    self.dynamicTracks.removeValue(forKey: id)
+                    self.htmlCache.removeAllObjects()
+                    let newStamp = self.fileStamp(dst)
+                    let hash = digest(newBytes)
+                    let ts = Int(Date().timeIntervalSince1970 * 1000)
+                    DispatchQueue.main.async {
+                        if self.watchedDocID == id { self.watchedStamp = newStamp }
+                        done(.success(["id": id, "fileHash": hash, "kind": newKind, "updatedAt": ts, "backup": backupName]))
+                    }
+                } catch {
+                    DispatchQueue.main.async { done(.failure(error)) }
+                }
+            }
+        }
+        if ext == "docx" || ext == "pptx" {
+            let isPptx = ext == "pptx"
+            storage.async {
+                do {
+                    let rendered = isPptx ? try renderPptxForPDF(url) : try renderDocxForPDF(url)
+                    DispatchQueue.main.async {
+                        let job = DocxPDFJob()
+                        job.run(rendered) { [job] res in
+                            _ = job
+                            switch res {
+                            case .failure(let err): done(.failure(err))
+                            case .success(let pdfBytes):
+                                guard let check = PDFDocument(data: pdfBytes), !check.isLocked, check.pageCount > 0 else {
+                                    done(.failure(fail("生成的 PDF 内容无效，请检查原文档。"))); return
+                                }
+                                finishWrite(pdfBytes, "pdf")
+                            }
+                        }
+                    }
+                } catch {
+                    DispatchQueue.main.async { done(.failure(error)) }
+                }
+            }
+            return
+        }
+        storage.async {
+            do {
+                let bytes: Data
+                var newKind = wantPDF ? "pdf" : "html"
+                if ext == "txt" {
+                    bytes = try convertTxtToHTML(url)
+                } else if ext == "md" || ext == "markdown" {
+                    bytes = try convertMarkdownToHTML(url)
+                } else {
+                    bytes = try Data(contentsOf: url, options: .mappedIfSafe)
+                    if wantPDF {
+                        guard let file = PDFDocument(data: bytes), !file.isLocked, file.pageCount > 0 else {
+                            throw fail("请使用未加密、可打开的 PDF。")
+                        }
+                    } else {
+                        guard String(data: bytes, encoding: .utf8) != nil else {
+                            throw fail("请使用 UTF-8 编码的 HTML。")
+                        }
+                        if ListeningPack.isListeningPack(bytes) { newKind = "audio" }
+                    }
+                }
+                finishWrite(bytes, newKind)
+            } catch {
+                DispatchQueue.main.async { done(.failure(error)) }
+            }
+        }
+    }
     func importBooks(_ urls:[URL], _ done:@escaping(Result<[Dict],Error>)->Void) {
         var out:[Dict]=[]
         func step(_ idx:Int) {
@@ -564,8 +801,9 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
     }
     func windowShouldClose(_ sender:NSWindow)->Bool { NSApp.terminate(nil); return false }
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
-        if !ready || closed {return .terminateNow}
+        if !ready || closed {stopWatchingHTML();return .terminateNow}
         if quitting {return .terminateLater}
+        stopWatchingHTML()
         quitting=true
         web.callAsyncJavaScript("return await window.finishSession?.()",arguments:[:],in:nil,in:.page){result in
             var ok=false
@@ -673,6 +911,7 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                     let original=root.appendingPathComponent("升级前的记录.json")
                     if !fm.fileExists(atPath:original.path){try bytes.write(to:original,options:.atomic)}
                     try JSONSerialization.data(withJSONObject:lib).write(to:snap,options:.atomic)
+                    storage.async { [weak self] in self?.syncPerDocNotePacks(lib) }
                     replyHandler(lib,nil)
                 } else {
                     let docs: [Dict] = []
@@ -680,12 +919,42 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                 }
             case "save","progress":
                 guard let data=m["data"] as? Dict else {throw fail("保存内容无效")}
-                storage.async {
+                storage.async { [weak self] in
                     do {
                         try JSONSerialization.data(withJSONObject:data).write(to:cmd=="progress" ? progressFile:store,options:.atomic)
+                        if cmd == "save" { self?.syncPerDocNotePacks(data) }
                         DispatchQueue.main.async{replyHandler(true,nil)}
                     }catch{DispatchQueue.main.async{replyHandler(nil,error.localizedDescription)}}
                 }
+            case "docPaths":
+                let srcURL=try source(id)
+                let noteURL=notesDir.appendingPathComponent(id+".json")
+                let editable = id != manifest[names[1]]
+                storage.async { [weak self] in
+                    if let self=self, !fm.fileExists(atPath:noteURL.path),
+                       let raw=try? Data(contentsOf:store),
+                       let lib=try? JSONSerialization.jsonObject(with:raw) as? Dict {
+                        self.syncPerDocNotePacks(lib, onlyDocID:id)
+                    }
+                    DispatchQueue.main.async {
+                        replyHandler([
+                            "source": srcURL.path,
+                            "notes": noteURL.path,
+                            "shotsDir": shots.path,
+                            "editable": editable
+                        ], nil)
+                    }
+                }
+            case "revealFile":
+                let srcURL=try source(id)
+                guard fm.fileExists(atPath:srcURL.path) else { throw fail("找不到原文件") }
+                #if !VERIFY
+                NSWorkspace.shared.activateFileViewerSelecting([srcURL])
+                #endif
+                replyHandler(true,nil)
+            case "watchHTML":
+                if id.isEmpty { stopWatchingHTML() } else { watchHTML(id:id) }
+                replyHandler(true,nil)
             case "track":
                 guard id.range(of:"^[0-9]+-[0-9]+$",options:.regularExpression) != nil else{throw fail("录音编号无效")}
                 let docId = m["doc"] as? String ?? ""
@@ -718,24 +987,49 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                     }catch{DispatchQueue.main.async{replyHandler(nil,error.localizedDescription)}}
                 }
             case "html":
-                if let cached=htmlCache.object(forKey:id as NSString){replyHandler(cached as String,nil);return}
                 let audio=id==manifest[names[1]]
                 let url=audio ? res.appendingPathComponent("listening.html") : try source(id)
+                let attrs = try? fm.attributesOfItem(atPath: url.path)
+                let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                let fsize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                let cacheKey = "\(id):\(Int64(mtime * 1000)):\(fsize)" as NSString
+                if let cached=htmlCache.object(forKey:cacheKey){replyHandler(cached as String,nil);return}
                 storage.async { [weak self] in
                     do {
                         let bytes=try Data(contentsOf:url,options:.mappedIfSafe)
-                        guard audio || digest(bytes)==id else{throw fail("资料内容已变更或编码无效，请重新导入。")}
                         let html: String
                         if !audio, let prepared = ListeningPack.prepare(bytes) {
                             self?.dynamicTracks[id] = prepared.tracks
                             html = prepared.html
                         } else {
-                            guard let raw = String(data:bytes,encoding:.utf8) else { throw fail("资料内容已变更或编码无效，请重新导入。") }
+                            guard let raw = String(data:bytes,encoding:.utf8) else { throw fail("资料编码无效（非 UTF-8），请检查文件。") }
                             html = raw
                         }
-                        self?.htmlCache.setObject(html as NSString,forKey:id as NSString,cost:html.utf8.count)
+                        self?.htmlCache.setObject(html as NSString,forKey:cacheKey,cost:html.utf8.count)
                         DispatchQueue.main.async{replyHandler(html,nil)}
                     }catch{DispatchQueue.main.async{replyHandler(nil,error.localizedDescription)}}
+                }
+            case "replaceFile":
+                guard id != manifest[names[1]] else { throw fail("内置听力包不支持原地替换。") }
+                let expectedKind = (m["kind"] as? String) ?? "html"
+                let panel = NSOpenPanel()
+                panel.allowedContentTypes = expectedKind == "pdf"
+                    ? [.pdf, docxContentType, pptxContentType]
+                    : [.html, mdContentType, .plainText]
+                panel.allowsMultipleSelection = false
+                panel.message = "选择新版本文件以原地替换（旧版将自动备份，笔记与标注全部保留）"
+                panel.beginSheetModal(for: win) { result in
+                    guard result == .OK, let url = panel.urls.first else { replyHandler(false, nil); return }
+                    let ext = url.pathExtension.lowercased()
+                    if ext == "docx" || ext == "pptx" {
+                        self.emit("message", ["text": "正在排版新版本文档，请稍候…"])
+                    }
+                    self.replaceBookFile(id: id, url: url, expectedKind: expectedKind) { res in
+                        switch res {
+                        case .success(let info): replyHandler(info, nil)
+                        case .failure(let err): replyHandler(nil, err.localizedDescription)
+                        }
+                    }
                 }
             case "import","old":
                 let panel=NSOpenPanel()

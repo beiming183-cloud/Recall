@@ -685,6 +685,56 @@ function equalAnchor(a, b) {
     keys.every((k) => equalAnchor(a[k], b[k]))
   )
 }
+// Float-proof anchor comparison: native selections are rounded to 0.01pt.
+function roundAnchor(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return Math.round(v * 100) / 100
+  if (Array.isArray(v)) return v.map(roundAnchor)
+  if (v && typeof v === 'object')
+    return Object.fromEntries(
+      Object.keys(v)
+        .sort()
+        .map((k) => [k, roundAnchor(v[k])]),
+    )
+  return v
+}
+function partsBounds(parts) {
+  if (!Array.isArray(parts) || !parts.length) return null
+  let x0 = Infinity,
+    y0 = Infinity,
+    x1 = -Infinity,
+    y1 = -Infinity
+  for (const p of parts) {
+    if (!p || typeof p !== 'object') return null
+    const x = Number(p.x),
+      y = Number(p.y),
+      w = Number(p.w),
+      h = Number(p.h)
+    if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return null
+    x0 = Math.min(x0, x)
+    y0 = Math.min(y0, y)
+    x1 = Math.max(x1, x + w)
+    y1 = Math.max(y1, y + h)
+  }
+  return { x0, y0, x1, y1 }
+}
+// New selections store tight non-overlapping line bands; legacy notes keep
+// PDFKit's tall line boxes. Treat them as the same range when the horizontal
+// extent matches, line counts agree, and the vertical spans overlap heavily.
+function sameLooseParts(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  const A = partsBounds(a),
+    B = partsBounds(b)
+  if (!A || !B) return false
+  const xTol = Math.max(4, (A.x1 - A.x0) * 0.06)
+  if (Math.abs(A.x0 - B.x0) > xTol || Math.abs(A.x1 - B.x1) > xTol) return false
+  const overlap = Math.min(A.y1, B.y1) - Math.max(A.y0, B.y0)
+  if (overlap <= 0) return false
+  return overlap >= Math.min(A.y1 - A.y0, B.y1 - B.y0) * 0.55
+}
+function sameAnchor(key, a, b) {
+  if (equalAnchor(roundAnchor(a), roundAnchor(b))) return true
+  return key === 'parts' && sameLooseParts(a, b)
+}
 function applyMark(type = 'highlight') {
   if (!pending || pending.doc !== book?.id) return
   const n = pending
@@ -698,7 +748,7 @@ function applyMark(type = 'highlight') {
         m.page === n.page &&
         m.num === n.num &&
         m[key] &&
-        equalAnchor(m[key], n[key]),
+        sameAnchor(key, m[key], n[key]),
     )
   if (same) {
     if (same.color !== color) {
@@ -790,6 +840,10 @@ function shortcuts(e) {
   }
   if (e.target.closest?.('input,textarea,select,[contenteditable]')) return
   if (e.key === 'Escape') {
+    if (typeof cancelRebind === 'function' && cancelRebind()) {
+      e.preventDefault()
+      return
+    }
     if (!$('htmlFind').hidden) {
       e.preventDefault()
       ctx?.clearFind?.()
@@ -1189,6 +1243,11 @@ window.nativeAction = (kind, data) => {
     captureNativeKey?.(data.key)
   )
     return
+  if (kind === 'htmlChanged') {
+    if (book && ctx && (!data.doc || book.id === data.doc) && book.kind !== 'pdf')
+      ctx.reloadHTML?.()
+    return
+  }
   if (!book || !ctx || (data.doc && book.id !== data.doc) || $('modal').open)
     return
   if (kind === 'htmlBack') ctx.goBack?.()
@@ -1233,6 +1292,7 @@ window.nativeAction = (kind, data) => {
       changeZoom(scaleNow * data.factor, data.x, data.y, data.ended)
   }
   if (kind === 'escape') {
+    if (typeof cancelRebind === 'function') cancelRebind()
     if (cleanPage) showCleanPage(false)
     activeSymbolID = null
     ctx?.selectSymbol?.(null)

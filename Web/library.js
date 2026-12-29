@@ -160,12 +160,40 @@ function orderUI() {
     )
     .join('')}</select></label>`
 }
+const listColumnDefs = [
+  { key: 'prog', label: '进度', cls: 'colProg', width: 'minmax(96px, 1.1fr)' },
+  { key: 'course', label: '课程', cls: 'colCourse', width: 'minmax(84px, 0.95fr)' },
+  { key: 'notes', label: '笔记', cls: 'colNotes', width: '68px' },
+  { key: 'kind', label: '种类', cls: 'colKind', width: '92px' },
+  { key: 'added', label: '添加时间', cls: 'colAdded', width: '112px', sort: 'added' },
+  { key: 'recent', label: '上次打开', cls: 'colRecent', width: '112px', sort: 'recent' },
+]
+const defaultListCols = ['prog', 'kind', 'added', 'recent']
+function activeListCols() {
+  const saved = Array.isArray(db.listCols) ? db.listCols : defaultListCols
+  const set = new Set(saved)
+  return listColumnDefs.filter((c) => set.has(c.key))
+}
+function listGridTemplate() {
+  const cols = activeListCols()
+  return `minmax(220px, 2.8fr) ${cols.map((c) => c.width).join(' ')} 32px`.replace(/\s+/g, ' ')
+}
 function listHeaderUI() {
+  const cols = activeListCols()
+  const activeSet = new Set(cols.map((c) => c.key))
   const col = (key, label, cls = '') =>
     key
       ? `<button type="button" class="colSort ${cls} ${db.order === key ? 'active' : ''}" data-sort="${key}">${label}${db.order === key ? ' ↓' : ''}</button>`
       : `<span class="colLabel ${cls}">${label}</span>`
-  return `<div class="listHeader" role="row">${col('title', '名称', 'colName')}${col('', '进度', 'colProg')}${col('', '种类', 'colKind')}${col('added', '添加时间', 'colAdded')}${col('recent', '上次打开', 'colRecent')}<span class="colAct"></span></div>`
+  const menu = `<div class="colMenu" hidden role="menu" aria-label="自定义显示列"><div class="colMenuHead"><span>显示列</span><button type="button" class="colReset">恢复默认</button></div>${listColumnDefs
+    .map(
+      (c) =>
+        `<label class="colOption"><input type="checkbox" data-col="${c.key}" ${activeSet.has(c.key) ? 'checked' : ''}><span>${c.label}</span></label>`,
+    )
+    .join('')}</div>`
+  return `<div class="listHeader" role="row">${col('title', '名称', 'colName')}${cols
+    .map((c) => col(c.sort || '', c.label, c.cls))
+    .join('')}<span class="colAct"><button type="button" class="colConfigBtn" title="自定义显示列" aria-label="自定义显示列" aria-expanded="false">${icon('sliders-horizontal')}</button></span>${menu}</div>`
 }
 function finderIcon(kind) {
   const accent = kind === 'pdf' ? '#d94848' : kind === 'audio' ? '#1f9d6c' : '#0071e3'
@@ -183,7 +211,24 @@ function renderBook(b, titleCounts = {}) {
   if (db.list) {
     const dupNote = isDup && addedText !== '内置' ? `<span class="dupNote">${esc(addedText)}</span>` : ''
     const progText = prog ? prog.label : '未打开'
-    return `<div class="book" data-book="${b.id}" ${custom ? 'draggable="true"' : ''}><button title="${esc(b.title)} · 添加：${esc(addedText)} · 上次打开：${esc(openedText)}" class="open listRow" data-open="${b.id}"><span class="colName">${finderIcon(b.kind)}<span class="nameLine"><strong>${esc(b.title)}</strong>${dupNote}</span></span><span class="colProg ${prog ? '' : 'muted'}">${esc(progText)}</span><span class="colKind">${kindFull}</span><span class="colAdded">${esc(addedText)}</span><span class="colRecent">${esc(openedText)}</span></button><button class="more" title="编辑、换封面或删除教材" data-edit="${b.id}">${icon('ellipsis')}</button></div>`
+    const nCount = notesFor(b).length
+    const cells = activeListCols()
+      .map((c) => {
+        if (c.key === 'prog')
+          return `<span class="colProg ${prog ? '' : 'muted'}">${esc(progText)}</span>`
+        if (c.key === 'course')
+          return `<span class="colCourse">${esc(b.course || '—')}</span>`
+        if (c.key === 'notes')
+          return `<span class="colNotes ${nCount ? '' : 'muted'}">${nCount ? nCount + ' 条' : '—'}</span>`
+        if (c.key === 'kind') return `<span class="colKind">${kindFull}</span>`
+        if (c.key === 'added')
+          return `<span class="colAdded">${esc(addedText)}</span>`
+        if (c.key === 'recent')
+          return `<span class="colRecent">${esc(openedText)}</span>`
+        return ''
+      })
+      .join('')
+    return `<div class="book" data-book="${b.id}" ${custom ? 'draggable="true"' : ''}><button title="${esc(b.title)} · 添加：${esc(addedText)} · 上次打开：${esc(openedText)}" class="open listRow" data-open="${b.id}"><span class="colName">${finderIcon(b.kind)}<span class="nameLine"><strong>${esc(b.title)}</strong>${dupNote}</span></span>${cells}</button><button class="more" title="编辑、换封面或删除教材" data-edit="${b.id}">${icon('ellipsis')}</button></div>`
   }
   const badge = isDup && addedText !== '内置' ? `<span class="dupNote">${esc(addedText)}</span>` : ''
   const info = [
@@ -209,6 +254,51 @@ function wireOrder() {
       save()
     }
   })
+  const colBtn = grid.querySelector('.colConfigBtn')
+  const colMenu = grid.querySelector('.colMenu')
+  if (colBtn && colMenu) {
+    const toggleMenu = (open) => {
+      colMenu.hidden = !open
+      colBtn.setAttribute('aria-expanded', String(open))
+    }
+    colBtn.onclick = (e) => {
+      e.stopPropagation()
+      toggleMenu(colMenu.hidden)
+    }
+    colMenu.onclick = (e) => e.stopPropagation()
+    const applyCols = (next) => {
+      db.listCols = next
+      home()
+      save()
+      const reopenedBtn = $('shelf').querySelector('.colConfigBtn')
+      const reopenedMenu = $('shelf').querySelector('.colMenu')
+      if (reopenedBtn && reopenedMenu) {
+        reopenedMenu.hidden = false
+        reopenedBtn.setAttribute('aria-expanded', 'true')
+      }
+    }
+    colMenu.querySelectorAll('input[data-col]').forEach((cb) => {
+      cb.onchange = () => {
+        const chosen = [...colMenu.querySelectorAll('input[data-col]:checked')].map(
+          (el) => el.dataset.col,
+        )
+        applyCols(chosen)
+      }
+    })
+    const resetBtn = colMenu.querySelector('.colReset')
+    if (resetBtn) resetBtn.onclick = () => applyCols(defaultListCols.slice())
+    if (window._closeColMenu)
+      document.removeEventListener('click', window._closeColMenu)
+    window._closeColMenu = () => {
+      const m = $('shelf')?.querySelector('.colMenu')
+      const b = $('shelf')?.querySelector('.colConfigBtn')
+      if (m && !m.hidden) {
+        m.hidden = true
+        b?.setAttribute('aria-expanded', 'false')
+      }
+    }
+    document.addEventListener('click', window._closeColMenu)
+  }
   let moving = ''
   grid.ondragstart = (e) => {
     const cell = e.target.closest('[draggable=true]')
@@ -270,9 +360,10 @@ async function bookInfo(b) {
     })
     $('jacketName').textContent = jackets[jacket] || '原封面'
   }
+  const canReplace = b.id !== db.builtins?.audio
   const task = dialog(
     '教材信息',
-    `<div class="bookedit"><div><div id="jacketPreview"></div><small id="jacketName"></small><button type="button" id="shuffle">${icon('shuffle')}换封面</button></div><div><label>名称<input id="title" required maxlength="120" value="${esc(b.title)}"></label><label>课程<input id="course" required maxlength="50" list="courses" value="${esc(b.course)}"></label><datalist id="courses">${[...new Set(books.map((x) => x.course))].map((x) => '<option>' + esc(x) + '</option>').join('')}</datalist>${tagField(b)}</div></div><div class="jacketstrip">${[-1, 0, 1, 2, 3, 4, 5].map((i) => `<button type="button" aria-label="${jackets[i] || '原封面'}" data-jacket="${i}" style="background-image:url('${i < 0 ? b.kind + '.jpg' : 'jacket' + i + '.svg'}')"></button>`).join('')}</div><label>自定义顺序中的位置<input type="number" min="1" max="${books.length}" id="rank" required value="${books.indexOf(b) + 1}"></label><small>累计阅读 ${duration(b)}　${b.time ? '上次打开 ' + new Date(b.time).toLocaleString('zh-CN') : '尚未打开'}</small><button type="button" class="danger removeBook" id="removeBook">${icon('trash-2')}删除教材</button>`,
+    `<div class="bookedit"><div><div id="jacketPreview"></div><small id="jacketName"></small><button type="button" id="shuffle">${icon('shuffle')}换封面</button></div><div><label>名称<input id="title" required maxlength="120" value="${esc(b.title)}"></label><label>课程<input id="course" required maxlength="50" list="courses" value="${esc(b.course)}"></label><datalist id="courses">${[...new Set(books.map((x) => x.course))].map((x) => '<option>' + esc(x) + '</option>').join('')}</datalist>${tagField(b)}</div></div><div class="jacketstrip">${[-1, 0, 1, 2, 3, 4, 5].map((i) => `<button type="button" aria-label="${jackets[i] || '原封面'}" data-jacket="${i}" style="background-image:url('${i < 0 ? b.kind + '.jpg' : 'jacket' + i + '.svg'}')"></button>`).join('')}</div><label>自定义顺序中的位置<input type="number" min="1" max="${books.length}" id="rank" required value="${books.indexOf(b) + 1}"></label><small>累计阅读 ${duration(b)}　${b.time ? '上次打开 ' + new Date(b.time).toLocaleString('zh-CN') : '尚未打开'}${b.updatedAt ? '　上次更新 ' + formatFileTime(b.updatedAt) : ''}</small><div class="bookActions"><button type="button" class="replaceBook" id="revealBook">${icon('folder')}定位原文件</button>${canReplace ? `<button type="button" class="replaceBook" id="replaceBook">${icon('folder-open')}替换文件（保留笔记）</button>` : ''}<button type="button" class="danger removeBook" id="removeBook">${icon('trash-2')}删除教材</button></div>`,
   )
   preview()
   $('title').oninput = preview
@@ -289,12 +380,46 @@ async function bookInfo(b) {
           preview()
         }),
     )
-  let remove = false
+  let remove = false,
+    replaced = false
+  if ($('revealBook')) {
+    $('revealBook').onclick = async () => {
+      try {
+        await api('revealFile', { id: b.id })
+        notify('已在访达中定位原文件')
+      } catch (e) {
+        notify('未能定位原文件 · ' + (e.message || e))
+      }
+    }
+  }
+  if ($('replaceBook')) {
+    $('replaceBook').onclick = async () => {
+      try {
+        const res = await api('replaceFile', { id: b.id, kind: b.kind })
+        if (!res) return
+        b.fileHash = res.fileHash
+        b.updatedAt = res.updatedAt || Date.now()
+        if (res.kind) b.kind = res.kind
+        if (typeof warmTab !== 'undefined' && warmTab?.book === b)
+          releaseWarmTab()
+        replaced = true
+        $('modal').close()
+        home()
+        await save()
+        notify(
+          `已更新《${b.title}》，旧版已备份，${notesFor(b).length} 条笔记已保留。`,
+        )
+      } catch (e) {
+        notify('替换失败 · ' + (e.message || e))
+      }
+    }
+  }
   $('removeBook').onclick = () => {
     remove = true
     $('modal').close()
   }
   const ok = await task
+  if (replaced) return
   if (remove) {
     if (
       !(await dialog(

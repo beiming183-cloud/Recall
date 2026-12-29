@@ -72,7 +72,7 @@ final class PrintJob:NSObject,WKNavigationDelegate {
 
 extension Shelf {
     func publish(_ m:Dict,_ reply:@escaping(Any?,String?)->Void)throws{
-        guard let ext=m["format"] as? String,["pdf","html","md"].contains(ext),let html=m["text"] as? String else{throw fail("无效的导出格式")}
+        guard let ext=m["format"] as? String,["pdf","html","md","json"].contains(ext),let html=m["text"] as? String else{throw fail("无效的导出格式")}
         let name=((m["name"] as? String ?? "复习笔记."+ext) as NSString).lastPathComponent
         var original:Data?
         if let id=m["id"] as? String,!id.isEmpty {

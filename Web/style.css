@@ -619,18 +619,126 @@ h2 {
 .listHeader,
 .compact .listRow {
   display: grid;
-  grid-template-columns: minmax(240px, 2.8fr) minmax(100px, 1.1fr) 92px 112px 112px 32px;
+  grid-template-columns: var(--list-cols, minmax(220px, 2.8fr) minmax(96px, 1.1fr) 92px 112px 112px 32px);
   align-items: center;
   gap: 12px;
   padding: 0 10px;
 }
 .listHeader {
+  position: relative;
   height: 30px;
   border-bottom: 1px solid var(--line);
   margin-bottom: 4px;
   font-size: 11.5px;
   font-weight: 500;
   color: var(--muted);
+}
+.listHeader .colAct {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+}
+.colConfigBtn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.colConfigBtn:hover,
+.colConfigBtn[aria-expanded='true'] {
+  color: var(--ink);
+  background: var(--hover);
+}
+.colConfigBtn svg {
+  width: 14px;
+  height: 14px;
+}
+.colMenu {
+  position: absolute;
+  top: 32px;
+  right: 4px;
+  z-index: 30;
+  min-width: 158px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--ink);
+}
+.colMenu[hidden] {
+  display: none;
+}
+.colMenuHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 2px 2px 6px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 2px;
+}
+.colReset {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  padding: 0 2px;
+  background: none;
+}
+.colReset:hover {
+  text-decoration: underline;
+  background: none;
+}
+.colOption {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--ink);
+  cursor: pointer;
+}
+.colOption:hover {
+  background: var(--hover);
+}
+.colOption input {
+  margin: 0;
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+}
+.bookActions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.replaceBook {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel-bg);
+  color: var(--ink);
+  font-size: 13px;
+}
+.replaceBook:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .listHeader .colSort,
 .listHeader .colLabel {
@@ -712,6 +820,8 @@ h2 {
   transform: none;
 }
 .compact .colProg,
+.compact .colCourse,
+.compact .colNotes,
 .compact .colKind,
 .compact .colAdded,
 .compact .colRecent {
@@ -722,7 +832,8 @@ h2 {
   text-overflow: ellipsis;
   font-variant-numeric: tabular-nums;
 }
-.compact .colProg:not(.muted) {
+.compact .colProg:not(.muted),
+.compact .colNotes:not(.muted) {
   color: var(--ink);
   opacity: 0.78;
 }
@@ -738,15 +849,8 @@ h2 {
   opacity: 1;
 }
 @media (max-width: 860px) {
-  .listHeader,
-  .compact .listRow {
-    grid-template-columns: minmax(180px, 2.2fr) 84px 104px 32px;
-  }
-  .listHeader .colProg,
-  .compact .colProg,
-  .listHeader .colRecent,
-  .compact .colRecent {
-    display: none;
+  .compact {
+    overflow-x: auto;
   }
 }
 .resume {
