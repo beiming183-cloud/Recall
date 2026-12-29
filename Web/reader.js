@@ -275,6 +275,7 @@ function htmlReader(b) {
   const audio = b.kind === 'audio',
     simple = b.kind === 'html'
   let parked = false,
+    parkedRevision = 0,
     outlineAction = null,
     backStack = [],
     hasScript = false,
@@ -2333,8 +2334,8 @@ function htmlReader(b) {
         })
     }
   }
-  async function init(isReload = false) {
-    let html = await api('html', { id: b.id })
+  async function init(isReload = false, source) {
+    let html = source ?? await api('html', { id: b.id })
     if (stopped) return
     if (isReload) captureStorage()
     lastRawHtml = html
@@ -2883,7 +2884,7 @@ function htmlReader(b) {
     if (!audio && !stopped && !parked)
       api('watchHTML', { id: b.id }).catch(() => {})
   }
-  async function reloadHTML() {
+  async function reloadHTML(source) {
     if (reloading || stopped || audio) return
     reloading = true
     try {
@@ -2932,7 +2933,7 @@ function htmlReader(b) {
       studyRail = false
       rail = mat
       baseTransform = null
-      await init(true)
+      await init(true, source)
       if (stopped) return
       if (d) {
         if (wasCloze) d.documentElement.classList.add('shelf-cloze')
@@ -3358,10 +3359,11 @@ function htmlReader(b) {
         w.cancelAnimationFrame(posFrame)
         posFrame = 0
       }
+      parkedRevision = noteRevision
       parked = true
       f.hidden = true
     },
-    resume() {
+    async resume() {
       parked = false
       f.hidden = false
       if (!audio) api('watchHTML', { id: b.id }).catch(() => {})
@@ -3375,8 +3377,18 @@ function htmlReader(b) {
         $('outline').onclick = outlineAction
         syncSidebar(false)
       }
+      if (parkedRevision !== noteRevision) paint()
       if (b.pos) restore(b.pos)
       wireHtmlPager()
+      // Only the foreground file is watched. Compare before replacing the
+      // frame so unsaved form inputs survive switching back to unchanged HTML.
+      if (simple) {
+        const frame = f
+        const source = await api('html', { id: b.id }).catch(() => null)
+        if (stopped || parked || f !== frame) return
+        if (source === null) notify('未能检查原文件，仍显示上次打开的版本')
+        else if (source !== lastRawHtml) await reloadHTML(source)
+      }
     },
     clear,
     capture,
@@ -3392,7 +3404,8 @@ function htmlReader(b) {
     },
     stop() {
       window.removeEventListener('message', onSandboxMessage)
-      if (!audio) api('watchHTML', { id: '' }).catch(() => {})
+      // park() already released our watch. The active tab now owns it.
+      if (!audio && !parked) api('watchHTML', { id: '' }).catch(() => {})
       if (boxDrag) {
         boxDrag.el.remove()
         boxDrag = null

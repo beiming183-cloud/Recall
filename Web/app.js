@@ -1471,7 +1471,7 @@ async function start(b, n, returning = null) {
   try {
     const c = returning || (b.kind === 'pdf' ? pdfReader(b) : htmlReader(b))
     ctx = c
-    if (returning) c.resume()
+    if (returning) await c.resume()
     else await c.init()
     if (c !== ctx) return
     c.ready = true

@@ -105,8 +105,9 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     const exportsLog = []
     const clipboardLog = []
     let queuedInbox = []
+    let currentQuiz = quizHTML
     await p.exposeFunction('readDoc', (id) =>
-      id === 'quiz' ? quizHTML : plainHTML,
+      id === 'quiz' ? currentQuiz : plainHTML,
     )
     await p.exposeFunction('recordExport', (m) => exportsLog.push(m))
     await p.exposeFunction('recordCopy', (t) => clipboardLog.push(t))
@@ -135,7 +136,11 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
                 return true
               }
               if (m.cmd === 'html') return window.readDoc(m.id)
-              if (m.cmd === 'watchHTML' || m.cmd === 'keys') return true
+              if (m.cmd === 'watchHTML') {
+                window.watchedDoc = m.id
+                return true
+              }
+              if (m.cmd === 'keys') return true
               if (m.cmd === 'pollInbox') return window.drainMockInbox()
               if (m.cmd === 'importPaths') {
                 if (m.text !== '`/Users/demo/deep/dir/纯静态页.html`')
@@ -196,7 +201,7 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     await p.waitForFunction(() => ctx?.ready)
     assert(await p.locator('#tools').isVisible(), 'annotation toolbar visible on scripted HTML')
     assert(await p.locator('#cloze').isVisible(), 'cloze button visible on scripted HTML')
-    const frame = p.frameLocator('#paper iframe')
+    const frame = p.frameLocator('#paper iframe:not([hidden])')
     assert.equal(await frame.locator('#probe').textContent(), 'interactive-ran')
 
     // 3. Auto-grading + localStorage persistence + native controls stay interactive
@@ -443,6 +448,23 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
       await p.waitForFunction(() => ctx?.ready)
       assert.equal(await p.locator('#htmlPct').textContent(), ratio * 100 + '%', 'position restored')
     }
+
+    // Park the quiz, add annotations in the background, and resume the live frame.
+    await frame.locator('#q2').fill('未提交的输入')
+    await p.evaluate(() => stepTab())
+    assert.equal(await p.evaluate(() => book.id), 'plain')
+    queuedInbox = [update]
+    await p.evaluate(() => window.pollAiInbox())
+    await p.evaluate(() => stepTab(true))
+    assert.equal(await frame.locator('mark[data-shelf]').count(), 2, 'new background note painted on resume')
+    assert.equal(await frame.locator('#q2').inputValue(), '未提交的输入', 'unchanged frame retained')
+    await p.evaluate(() => stepTab())
+    currentQuiz = quizHTML.replace('英语默写自测', '新版英语默写自测')
+    await p.evaluate(() => stepTab(true))
+    assert.equal(await frame.locator('#title').textContent(), '新版英语默写自测', 'parked file refreshed')
+    assert.equal(await frame.locator('mark[data-shelf]').count(), 2)
+    await p.evaluate(() => closeTabById('plain'))
+    assert.equal(await p.evaluate(() => window.watchedDoc), 'quiz', 'closing a parked tab keeps active watcher')
 
     // Simulate a native drag erasing an untagged textbox, an image-only
     // highlight and an entire annotated stroke in the same gesture.
