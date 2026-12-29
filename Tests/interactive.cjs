@@ -122,7 +122,7 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
         messageHandlers: {
           shelf: {
             postMessage: async (m) => {
-              if (m.cmd === 'load') return data
+              if (m.cmd === 'load') return structuredClone(data)
               if (m.cmd === 'save' || m.cmd === 'progress') {
                 if (m.cmd === 'save') data = m.data
                 else data = { ...data, ...m.data }
@@ -316,11 +316,50 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     await p.selectOption('#notes select', 'all')
     assert.equal(await p.locator('#notes .note').count(), 3, 'all filter shows manual + AI notes')
 
+    // A text-only redelivery must dirty the notes even after a full save.
+    const aiTexts = () => p.evaluate(() =>
+      db.notes.filter(n => n.source === 'ai').map(n => n.text))
+    const initialTexts = await aiTexts()
+    await p.evaluate(() => window.flushShelf())
+    const update = {
+      docId: 'quiz', batch: 'exam-prep-1',
+      items: [{ type: 'highlight', quote: '热力学第二定律指出孤立系统的熵永不减少', text: '订正后的结论' }],
+    }
+    queuedInbox = [update]
+    await p.evaluate(() => window.pollAiInbox())
+    await p.evaluate(() => window.flushShelf(true))
+    const saved = await p.evaluate(async () => (await api('load')).notes)
+    assert(saved.some(n => n.text === '订正后的结论'), 'updated AI text persisted on progress save')
+    await p.click('#undo')
+    assert.deepEqual(await aiTexts(), initialTexts, 'undo restores previous text')
+    await p.click('#redo')
+    const updatedTexts = await aiTexts()
+    assert(updatedTexts.includes('订正后的结论'))
+    queuedInbox = [{ ...update, replaceBatch: true, items: [null, {}] }]
+    await p.evaluate(() => window.pollAiInbox())
+    assert.deepEqual(await aiTexts(), updatedTexts, 'invalid replacement keeps the original batch')
+    queuedInbox = [{ ...update, replaceBatch: true }]
+    await p.evaluate(() => window.pollAiInbox())
+    assert.deepEqual(await aiTexts(), ['订正后的结论'])
+    await p.click('#undo')
+    assert.deepEqual(await aiTexts(), updatedTexts, 'one undo restores a replaced batch in order')
+
     await p.click('#notes .clearAiBtn')
     await p.click('#ok')
     await p.waitForFunction(() => db.notes.filter((n) => n.source === 'ai').length === 0)
     assert.equal(await p.locator('#notes .note').count(), 1, 'manual note preserved after clearing AI notes')
     assert(await p.locator('#notes .clearAiBtn').isHidden(), 'clear AI button hides when no AI notes')
+
+    await p.evaluate(() => window.nativeAction('history', { redo: false }))
+    assert.deepEqual(await aiTexts(), updatedTexts, 'undo restores both cleared AI notes')
+    await p.evaluate(() => window.nativeAction('history', { redo: true }))
+    assert.deepEqual(await aiTexts(), [], 'redo removes only AI notes')
+    await p.click('#undo')
+    await p.click('#undo')
+    assert.deepEqual(await aiTexts(), initialTexts)
+    await p.click('#undo')
+    assert.deepEqual(await aiTexts(), [], 'initial AI import is a single undo step')
+    assert.equal(await p.locator('#notes .note').count(), 1)
 
     // 9. Return to shelf and reopen -> localStorage and manual highlight both persist
     await p.click('#back')

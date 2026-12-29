@@ -404,18 +404,9 @@ function applyAiAnnotationPacks(packs) {
     const doc = db.docs.find((d) => d.id === docId && !d.removed)
     if (!doc || !Array.isArray(pack.items) || !pack.items.length) continue
     const batch = String(pack.batch || 'ai').slice(0, 80)
-    if (pack.replaceBatch) {
-      const before = db.notes.length
-      db.notes = db.notes.filter(
-        (n) => !(n.doc === docId && n.source === 'ai' && n.aiBatch === batch),
-      )
-      if (db.notes.length !== before) touchedDocs.add(docId)
-    }
-    const existingBySig = new Map()
-    for (const n of db.notes) {
-      if (n.doc === docId && n.source === 'ai') existingBySig.set(aiItemSig(n), n)
-    }
-    let docChanged = false
+    // Parse before replacing anything. An incomplete replacement must not
+    // discard the previous batch or leave an empty undo entry.
+    const incoming = []
     for (const raw of pack.items) {
       if (!raw || typeof raw !== 'object') continue
       const type = String(raw.type || raw.style || 'highlight').toLowerCase()
@@ -512,31 +503,45 @@ function applyAiAnnotationPacks(packs) {
           }
         }
       }
-      if (!note) continue
+      if (note) incoming.push(note)
+    }
+    if (pack.replaceBatch && incoming.length !== pack.items.length) {
+      notify('AI 标注批次不完整，已保留原标注')
+      continue
+    }
+    const removed = new Set()
+    const existingBySig = new Map()
+    for (const n of db.notes) {
+      if (n.doc !== docId || n.source !== 'ai') continue
+      if (pack.replaceBatch && n.aiBatch === batch) removed.add(n.id)
+      else existingBySig.set(aiItemSig(n), { ...n })
+    }
+    const edits = new Map()
+    const additions = new Map()
+    for (const note of incoming) {
       const sig = aiItemSig(note)
       const prev = existingBySig.get(sig)
-      if (prev) {
-        if (note.text && prev.text !== note.text) {
-          prev.text = note.text
-          prev.time = note.time
-          updated++
-          docChanged = true
-        }
-        if (note.image && !prev.image) {
-          prev.image = note.image
-          docChanged = true
-        }
+      if (!prev) {
+        additions.set(note.id, note)
+        existingBySig.set(sig, note)
         continue
       }
-      if (!docChanged) {
-        checkpoint(docId)
-        docChanged = true
-      }
-      db.notes.unshift(note)
-      existingBySig.set(sig, note)
-      added++
+      const textChanged = note.text && prev.text !== note.text
+      const imageAdded = note.image && !prev.image
+      if (!textChanged && !imageAdded) continue
+      if (textChanged) prev.text = note.text
+      if (imageAdded) prev.image = note.image
+      prev.time = note.time
+      if (!additions.has(prev.id)) edits.set(prev.id, prev)
     }
-    if (docChanged) touchedDocs.add(docId)
+    if (!removed.size && !edits.size && !additions.size) continue
+    checkpoint(docId, [...removed, ...edits.keys(), ...additions.keys()])
+    db.notes = [...additions.values()].reverse().concat(
+      db.notes.filter(n => !removed.has(n.id)).map(n => edits.get(n.id) || n),
+    )
+    added += additions.size
+    updated += edits.size
+    touchedDocs.add(docId)
   }
   const docs = [...touchedDocs]
   if (docs.length) {
@@ -1000,8 +1005,9 @@ document.addEventListener('click', async (e) => {
         true,
       )
     ) {
-      checkpoint(book.id)
-      db.notes = db.notes.filter((x) => !(x.doc === book.id && x.source === 'ai'))
+      const ids = new Set(aiNotes.map(n => n.id))
+      checkpoint(book.id, [...ids])
+      db.notes = db.notes.filter(n => !ids.has(n.id))
       refresh()
       notify(`已清空 ${aiNotes.length} 条 AI 标注`)
     }
