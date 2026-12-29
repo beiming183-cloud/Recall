@@ -444,6 +444,56 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
       assert.equal(await p.locator('#htmlPct').textContent(), ratio * 100 + '%', 'position restored')
     }
 
+    // Simulate a native drag erasing an untagged textbox, an image-only
+    // highlight and an entire annotated stroke in the same gesture.
+    const erased = await p.evaluate(async () => {
+      const image = 'a'.repeat(64) + '.png'
+      const base = { doc: book.id, time: Date.now(), label: '临时样本', quote: '样本' }
+      db.notes.push(
+        { ...base, id: 'text', style: 'textbox', text: '保留这条笔记',
+          frame: { root: { path: [] }, x: 0.1, y: 0.2, w: 120, h: 40 } },
+        { ...base, id: 'shot', style: 'highlight', image },
+        { ...base, id: 'stroke', style: 'ink', image,
+          stroke: [{ x: 10, y: 10 }, { x: 12, y: 10 }] },
+        { ...base, id: 'empty', style: 'highlight' },
+      )
+      setTool('erase')
+      window.nativeAction('erasePoint', {
+        phase: 'start', x: 11, y: 10, radius: 8, targets: ['text', 'shot', 'empty'],
+      })
+      window.nativeAction('eraseEnd', {})
+      setTool('select')
+      await window.flushShelf(true)
+      return (await api('load')).notes.map(n => [n.id, n.style, n.text || '', !!n.image])
+        .filter(row => ['text', 'shot', 'stroke', 'empty'].includes(row[0])).sort()
+    })
+    assert.deepEqual(erased, [
+      ['shot', 'none', '', true],
+      ['stroke', 'none', '', true],
+      ['text', 'none', '保留这条笔记', false],
+    ])
+    await p.click('#undo')
+    assert(await p.evaluate(() => db.notes.some(n => n.id === 'text' && n.frame && n.text === '保留这条笔记')
+      && db.notes.some(n => n.id === 'stroke' && n.stroke && n.image)
+      && db.notes.some(n => n.id === 'empty')))
+    await p.click('#redo')
+    assert.equal(await p.evaluate(() => db.notes.filter(n =>
+      ['text', 'shot', 'stroke'].includes(n.id) && n.style === 'none').length), 3)
+
+    const split = await p.evaluate(() => {
+      db.notes.push({
+        id: 'split', doc: book.id, time: Date.now(), style: 'ink', label: '拆分笔迹',
+        stroke: [{ x: 0, y: 60 }, { x: 80, y: 60 }], image: 'b'.repeat(64) + '.png',
+      })
+      setTool('erase')
+      window.nativeAction('erasePoint', { phase: 'start', x: 40, y: 60, radius: 8 })
+      window.nativeAction('eraseEnd', {})
+      setTool('select')
+      const chunks = db.notes.filter(n => n.label === '拆分笔迹')
+      return [chunks.length, chunks.filter(n => n.image).length]
+    })
+    assert.deepEqual(split, [2, 1], 'splitting a stroke must not duplicate its attachment')
+
     assert.deepEqual(errors, [], 'no page errors: ' + errors.join('; '))
     console.log('Unified interactive+annotation & AI inbox passed all checks')
   } finally {

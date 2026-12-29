@@ -522,7 +522,7 @@ function erasePoint(p) {
         const id = i === 0 ? n.id : crypto.randomUUID()
         if (i) g.born.add(id)
         g.pending.add(id)
-        g.add({ ...n, id, stroke, ...(i ? { text: '', tags: [] } : {}) })
+        g.add({ ...n, id, stroke, ...(i ? { text: '', tags: [], image: undefined } : {}) })
       })
     }
   }
@@ -541,6 +541,10 @@ function flushInk(g) {
   g.pending.clear()
   g.markPending.clear()
 }
+// A stroke, highlight or textbox can carry an independent note or screenshot.
+function hasNoteContent(n) {
+  return (n.text && n.text !== n.symbol) || n.tags?.length || n.image
+}
 function finishErase() {
   const g = erasing
   if (!g) return
@@ -556,10 +560,7 @@ function finishErase() {
       const idx = db.notes.findIndex((n) => n.id === id && n.doc === book.id)
       if (idx < 0) continue
       const n = db.notes[idx]
-      if (
-        (n.text && n.text !== n.symbol && n.style !== 'textbox') ||
-        n.tags?.length
-      ) {
+      if (hasNoteContent(n)) {
         if (n.frame) delete n.frame
         if (n.symbol) delete n.symbol
         n.style = 'none'
@@ -576,7 +577,7 @@ function finishErase() {
       const n = g.strokes.get(id)?.n,
         old = g.changes.get(id)
       if (n) db.notes.unshift(n)
-      else if (old && (old.text || old.tags?.length)) {
+      else if (old && hasNoteContent(old)) {
         const { stroke, ...rest } = old
         db.notes.unshift({ ...rest, style: 'none' })
       }
@@ -656,7 +657,7 @@ function setTool(next) {
 function erase(n) {
   if (!n) return
   checkpoint(n.doc, n.id)
-  if ((n.text && n.text !== n.symbol) || n.tags?.length || n.image) {
+  if (hasNoteContent(n)) {
     if (n.frame) delete n.frame
     if (n.symbol) delete n.symbol
     n.style = 'none'
