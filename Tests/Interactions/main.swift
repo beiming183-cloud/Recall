@@ -491,10 +491,14 @@ do {
  NSGraphicsContext.restoreGraphicsState();tightGC.endPDFPage();tightGC.closePDF()
  let tightDoc=PDFDocument(data:tightData as Data)!, tightPage=tightDoc.page(at:0)!
  v.render([]);v.document=tightDoc;v.fit("page");v.go(to:tightPage);v.layoutDocumentView()
- let rawLines=(tightPage.selection(for:tightPage.bounds(for:.cropBox))?.selectionsByLine() ?? []).map{$0.bounds(for:tightPage)}
+ guard let tightSelection=tightPage.selection(for:tightPage.bounds(for:.cropBox)) else { print("missing tight selection");exit(1) }
+ let rawLines=tightSelection.selectionsByLine().map{$0.bounds(for:tightPage)}
  let rawOverlap=rawLines.count==6 ? rawLines[0].intersection(rawLines[1]).height : 0
  check(rawLines.count==6 && rawOverlap>5,"tight fixture reproduces overlapping PDFKit line boxes: count=\(rawLines.count) overlap=\(rawOverlap)")
  guard rawLines.count==6 else { print("failed checks",failures);exit(1) }
+ let imported = StudyPDF.normalizedParts(tightSelection)
+ let gaps = zip(imported, imported.dropFirst()).map { $0.rect.minY - $1.rect.maxY }
+ check(imported.count == 6 && gaps.allSatisfy { $0 > 0 }, "imported tight lines have disjoint final bands")
  func ev(_ type:NSEvent.EventType,_ pt:CGPoint)->NSEvent {
   let at=v.convert(v.convert(pt,from:tightPage),to:nil)
   return NSEvent.mouseEvent(with:type,location:at,modifierFlags:[],timestamp:0,windowNumber:win.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:1)!
@@ -614,7 +618,7 @@ do {
   CGRect(x:418.75,y:336.11,width:289.8,height:41.95),
   CGRect(x:34.2,y:307.87,width:292.15,height:40.0)
  ]
- let staggerNorm=v.normalizeLineRects(staggerLines)
+ let staggerNorm=StudyPDF.normalizeLineRects(staggerLines)
  check(staggerNorm.count==2 && staggerNorm[0].minY > staggerNorm[1].maxY + 1.5,"staggered non-overlapping-X cross-line rects separate cleanly: \(staggerNorm)")
  // Consecutive inflated lines next to compact lines must propagate height normalization
  let cascadeLines:[CGRect]=[
@@ -622,7 +626,7 @@ do {
   CGRect(x:399.8,y:331.9,width:312.2,height:40.0),
   CGRect(x:399.8,y:305.0,width:309.5,height:27.9)
  ]
- let cascadeNorm=v.normalizeLineRects(cascadeLines)
+ let cascadeNorm=StudyPDF.normalizeLineRects(cascadeLines)
  let cascadeSpread=(cascadeNorm.map(\.height).max() ?? 0) - (cascadeNorm.map(\.height).min() ?? 0)
  check(cascadeNorm.count==3 && cascadeSpread < 2.0,"cascaded inflated rows normalize uniformly, heights=\(cascadeNorm.map(\.height))")
  // Single-line legacy inflated note snaps to page visual band rather than staying 37pt tall

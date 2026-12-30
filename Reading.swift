@@ -920,7 +920,7 @@ final class StudyPDF: PDFView {
         let clean = pick.text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
         guard !clean.isEmpty else { return false }
         let parts = pick.parts.isEmpty
-            ? normalizedParts(pick.selection)
+            ? Self.normalizedParts(pick.selection)
             : pick.parts.map { (page, $0) }
         guard !parts.isEmpty else { return false }
         bubble.isHidden = true
@@ -996,7 +996,7 @@ final class StudyPDF: PDFView {
                 if let native = p.selection(from:pt,to:target) {
                     selection = native
                     quote = native.string
-                    parts = normalizedParts(native)
+                    parts = Self.normalizedParts(native)
                 }
             } else {
                 let now=CFAbsoluteTimeGetCurrent()
@@ -1010,7 +1010,7 @@ final class StudyPDF: PDFView {
                     } else if let native=document?.selection(from:p,at:pt,to:end,at:target) {
                         selection=native
                         quote=native.string
-                        parts=normalizedParts(native)
+                        parts=Self.normalizedParts(native)
                     }
                 } else {
                     return
@@ -1296,7 +1296,7 @@ final class StudyPDF: PDFView {
     private func applySelection(_ selection: PDFSelection?, text: String?, parts: [(page: PDFPage, rect: CGRect)], emit: Bool){
         selecting?.cancel();selecting=nil
         var finalParts=parts
-        if finalParts.isEmpty, let selection=selection { finalParts=normalizedParts(selection) }
+        if finalParts.isEmpty, let selection=selection { finalParts=Self.normalizedParts(selection) }
         let rawText=text ?? selection?.string ?? ""
         let clean=rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let selection=selection, !clean.isEmpty, !finalParts.isEmpty else {
@@ -1323,7 +1323,8 @@ final class StudyPDF: PDFView {
         syncSelectionLayer()
         if emit { emitSelectionNow() }
     }
-    private func normalizedParts(_ selection: PDFSelection) -> [(page: PDFPage, rect: CGRect)] {
+    // Background imports and live selections both persist final line bands (geom 2).
+    nonisolated static func normalizedParts(_ selection: PDFSelection) -> [(page: PDFPage, rect: CGRect)] {
         var order=[PDFPage]()
         var byPage=[ObjectIdentifier:[CGRect]]()
         for line in selection.selectionsByLine() {
@@ -1341,7 +1342,7 @@ final class StudyPDF: PDFView {
         }
         return out
     }
-    func normalizeLineRects(_ rects:[CGRect])->[CGRect]{
+    nonisolated static func normalizeLineRects(_ rects:[CGRect])->[CGRect]{
         bandRects(mergeLineRects(rects))
     }
     private func clearSelectionSilently(){
@@ -1886,7 +1887,7 @@ final class StudyPDF: PDFView {
                 parts.append(["num":pageNo(p),"x":r.minX,"y":r.minY,"w":r.width,"h":r.height])
             }
         } else {
-            for (p,r) in normalizedParts(selection) {
+            for (p,r) in Self.normalizedParts(selection) {
                 parts.append(["num":pageNo(p),"x":r.minX,"y":r.minY,"w":r.width,"h":r.height])
             }
         }
@@ -1895,7 +1896,7 @@ final class StudyPDF: PDFView {
     }
     // Merge fragmented same-line rects (e.g. LaTeX math superscripts/subscripts)
     // into smooth line bands without fusing distinct adjacent text lines.
-    func mergeLineRects(_ rects:[CGRect])->[CGRect]{
+    nonisolated static func mergeLineRects(_ rects:[CGRect])->[CGRect]{
         guard rects.count > 1 else { return rects }
         func isMathScript(_ aMinY:CGFloat,_ aMaxY:CGFloat,_ aW:CGFloat,_ bMinY:CGFloat,_ bMaxY:CGFloat,_ bW:CGFloat,_ gapX:CGFloat)->Bool{
             let aH=max(1,aMaxY-aMinY), bH=max(1,bMaxY-bMinY)
@@ -2567,7 +2568,7 @@ final class StudyPDF: PDFView {
                             rows=VisualRows(p)
                             legacyRows[num]=rows
                         }
-                        let merged=mergeLineRects(raw)
+                        let merged=Self.mergeLineRects(raw)
                         if rows.isUsable {
                             var snapped=[CGRect]()
                             var allMatched=true

@@ -363,12 +363,10 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
     private func partsFromPDFSelection(_ sel:PDFSelection, pdf:PDFDocument)->(page:Int, parts:[Dict])? {
         var parts:[Dict]=[]
         var firstPage=0
-        for line in sel.selectionsByLine() {
-            guard let pg=line.pages.first else { continue }
+        for (pg,r) in StudyPDF.normalizedParts(sel) {
             let idx=pdf.index(for:pg)
             guard idx != NSNotFound else { continue }
             let pno=idx + 1
-            let r=line.bounds(for:pg)
             guard r.width >= 0.5 && r.height >= 0.5 else { continue }
             if firstPage == 0 { firstPage=pno }
             parts.append(["num":pno, "x":Double(r.minX), "y":Double(r.minY), "w":Double(r.width), "h":Double(r.height)])
