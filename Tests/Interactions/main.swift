@@ -79,6 +79,36 @@ check(eraseTargets.contains("hl1") && eraseTargets.contains("sym1"),"drag-to-era
 v.send={kind,payload in events.append(kind)}
 
 v.cancelGesture();v.styleMode="select";events=[]
+// A visible box centred at (0.5, 0.25) from the top left must pick the
+// same marker after rotation, not just produce a bitmap of the right size.
+do {
+ let surface=StudyPDF(frame:host.bounds)
+ surface.displayBox = .cropBox
+ let box:Dict=["x":0.25,"y":0.125,"w":0.5,"h":0.25]
+ for (rotation,marker) in [(0,CGPoint(x:288,y:672)), (90,CGPoint(x:144,y:448)),
+                            (180,CGPoint(x:288,y:224)), (270,CGPoint(x:432,y:448))] {
+  let data=NSMutableData()
+  var media=CGRect(x:0,y:0,width:576,height:896)
+  let gc=CGContext(consumer:CGDataConsumer(data:data as CFMutableData)!,mediaBox:&media,nil)!
+  gc.beginPDFPage(nil)
+  gc.setFillColor(CGColor(red:0,green:1,blue:0,alpha:1))
+  gc.fill(CGRect(x:marker.x-20,y:marker.y-20,width:40,height:40))
+  gc.endPDFPage();gc.closePDF()
+  let doc=PDFDocument(data:data as Data)!, page=doc.page(at:0)!
+  page.rotation=rotation
+  surface.document=doc
+  let bytes=try surface.cropPageBox(["num":1,"box":box])
+  guard let image=NSBitmapImageRep(data:bytes) else { check(false,"decode crop");continue }
+  let landscape=rotation % 180 == 90
+  check(abs(image.pixelsWide - (landscape ? 1344 : 864)) <= 1 && abs(image.pixelsHigh - (landscape ? 432 : 672)) <= 1,
+        "crop dimensions at \(rotation) degrees")
+  let center=image.colorAt(x:image.pixelsWide/2,y:image.pixelsHigh/2)?.usingColorSpace(.deviceRGB)
+  check((center?.greenComponent ?? 0)>0.8 && (center?.redComponent ?? 1)<0.2,"visible marker at \(rotation) degrees")
+  let region=try renderPDFBox(box,on:page,displayBox:.cropBox).pageCrop
+  check(abs(region.midX-marker.x)<0.01 && abs(region.midY-marker.y)<0.01,"caption region at \(rotation) degrees")
+ }
+}
+
 let data=NSMutableData();var media=CGRect(x:0,y:0,width:510,height:768)
 let gc=CGContext(consumer:CGDataConsumer(data:data as CFMutableData)!,mediaBox:&media,nil)!
 gc.beginPDFPage(nil);NSGraphicsContext.saveGraphicsState();NSGraphicsContext.current=NSGraphicsContext(cgContext:gc,flipped:false)

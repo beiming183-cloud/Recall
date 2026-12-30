@@ -84,6 +84,44 @@ private func scalar(_ value:Any?)->CGFloat?{
     if let n=value as? NSNumber {return CGFloat(n.doubleValue)}
     return value as? CGFloat
 }
+
+// The stored box uses fractions of the rotated, visible page, starting at
+// its top left. Rasterize in display space. Only text selection needs the
+// inverse transform back to unrotated PDF coordinates.
+func renderPDFBox(_ box: Dict, on page: PDFPage, displayBox: PDFDisplayBox) throws -> (png: Data, pageCrop: CGRect) {
+    guard let x = scalar(box["x"]), let y = scalar(box["y"]),
+          let w = scalar(box["w"]), let h = scalar(box["h"]),
+          x.isFinite, y.isFinite, w.isFinite, h.isFinite, w > 0, h > 0 else {
+        throw fail("PDF 框选矩形无效")
+    }
+    let transform = page.transform(for: displayBox)
+    let bounds = page.bounds(for: displayBox).applying(transform)
+    let crop = CGRect(x: bounds.minX + x * bounds.width, y: bounds.maxY - (y + h) * bounds.height,
+                      width: w * bounds.width, height: h * bounds.height).intersection(bounds)
+    guard crop.width >= 2, crop.height >= 2, crop.width.isFinite, crop.height.isFinite else {
+        throw fail("框选区域过小")
+    }
+    let scale = min(3.0, 1400.0 / max(crop.width, crop.height))
+    let pxW = min(1400, max(1, Int(ceil(crop.width * scale))))
+    let pxH = min(1400, max(1, Int(ceil(crop.height * scale))))
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes:nil, pixelsWide:pxW, pixelsHigh:pxH,
+        bitsPerSample:8, samplesPerPixel:4, hasAlpha:true, isPlanar:false,
+        colorSpaceName:.deviceRGB, bytesPerRow:0, bitsPerPixel:0
+    ), let ctx = NSGraphicsContext(bitmapImageRep: rep) else { throw fail("无法创建截图画布") }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = ctx
+    let cg = ctx.cgContext
+    cg.setFillColor(NSColor.white.cgColor)
+    cg.fill(CGRect(x:0, y:0, width:CGFloat(pxW), height:CGFloat(pxH)))
+    cg.scaleBy(x: scale, y: scale)
+    cg.translateBy(x: bounds.minX - crop.minX, y: bounds.minY - crop.minY)
+    page.draw(with: displayBox, to: cg)
+    NSGraphicsContext.restoreGraphicsState()
+    guard let png = rep.representation(using:.png, properties:[:]) else { throw fail("无法编码截图") }
+    return (png, crop.applying(transform.inverted()))
+}
+
 private final class InkPreview: NSView {
     let stroke = NSBezierPath()
     var color = NSColor.systemRed
@@ -2309,33 +2347,13 @@ final class StudyPDF: PDFView {
     func cropPageBox(_ m:Dict) throws -> Data {
         let num=max(1,min(count,m["num"] as? Int ?? 1))
         guard let p=document?.page(at:num-1),let box=m["box"] as? Dict else { throw fail("框选参数无效") }
-        let pageRect=p.bounds(for:displayBox)
-        let crop=onPage(box,p).intersection(pageRect)
-        guard crop.width>=2 && crop.height>=2 else { throw fail("框选区域过小") }
-        let scale=max(1.0,min(3.0,min(1400.0/crop.width,1400.0/crop.height)))
-        let pxW=max(1,Int(ceil(crop.width*scale))), pxH=max(1,Int(ceil(crop.height*scale)))
-        guard let rep=NSBitmapImageRep(
-            bitmapDataPlanes:nil,pixelsWide:pxW,pixelsHigh:pxH,
-            bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,
-            colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0
-        ), let ctx=NSGraphicsContext(bitmapImageRep:rep) else { throw fail("无法创建截图画布") }
         var hidden:[PDFAnnotation]=[]
         for (pg,a,_) in regions where pg===p && a.shouldDisplay {
             a.shouldDisplay=false
             hidden.append(a)
         }
         defer { for a in hidden { a.shouldDisplay = !concealed } }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current=ctx
-        let cg=ctx.cgContext
-        cg.setFillColor(NSColor.white.cgColor)
-        cg.fill(CGRect(x:0,y:0,width:CGFloat(pxW),height:CGFloat(pxH)))
-        cg.scaleBy(x:scale,y:scale)
-        cg.translateBy(x:-(crop.minX-pageRect.minX),y:-(crop.minY-pageRect.minY))
-        p.draw(with:displayBox,to:cg)
-        NSGraphicsContext.restoreGraphicsState()
-        guard let png=rep.representation(using:.png,properties:[:]) else { throw fail("无法编码截图") }
-        return png
+        return try renderPDFBox(box, on: p, displayBox: displayBox).png
     }
     private let inkColors=[
         NSColor(srgbRed:0.97,green:0.82,blue:0.22,alpha:1),

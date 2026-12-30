@@ -323,40 +323,10 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
             return false
         }
     }
-    private func pdfBoxRect(_ box:Dict, on page:PDFPage)->CGRect? {
-        let num:(Any?)->CGFloat? = { ($0 as? NSNumber).map { CGFloat($0.doubleValue) } }
-        guard let x0=num(box["x"]), let y0=num(box["y"]), let w0=num(box["w"]), let h0=num(box["h"]) else { return nil }
-        let x=max(0, min(1, x0)), y=max(0, min(1, y0))
-        let w=max(0, min(1 - x, w0)), h=max(0, min(1 - y, h0))
-        guard w >= 0.005 && h >= 0.005 else { return nil }
-        let disp=page.bounds(for:.cropBox).applying(page.transform(for:.cropBox))
-        let r=CGRect(x:disp.minX + x*disp.width, y:disp.maxY - (y + h)*disp.height, width:w*disp.width, height:h*disp.height).intersection(disp)
-        return (r.width >= 2 && r.height >= 2) ? r : nil
-    }
     private func cropPDFBoxOffline(page:PDFPage, box:Dict) throws -> (file:String, caption:String) {
-        guard let crop=pdfBoxRect(box, on:page) else { throw fail("PDF 框选矩形无效") }
-        let tr=page.transform(for:.cropBox)
-        let disp=page.bounds(for:.cropBox).applying(tr)
-        let scale=max(1.0, min(3.0, min(1400.0/crop.width, 1400.0/crop.height)))
-        let pxW=max(1, Int(ceil(crop.width*scale))), pxH=max(1, Int(ceil(crop.height*scale)))
-        guard let rep=NSBitmapImageRep(
-            bitmapDataPlanes:nil, pixelsWide:pxW, pixelsHigh:pxH,
-            bitsPerSample:8, samplesPerPixel:4, hasAlpha:true, isPlanar:false,
-            colorSpaceName:.deviceRGB, bytesPerRow:0, bitsPerPixel:0
-        ), let ctx=NSGraphicsContext(bitmapImageRep:rep) else { throw fail("无法创建 PDF 框选截图画布") }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current=ctx
-        let cg=ctx.cgContext
-        cg.setFillColor(NSColor.white.cgColor)
-        cg.fill(CGRect(x:0, y:0, width:CGFloat(pxW), height:CGFloat(pxH)))
-        cg.scaleBy(x:scale, y:scale)
-        cg.translateBy(x:-(crop.minX - disp.minX), y:-(crop.minY - disp.minY))
-        page.draw(with:.cropBox, to:cg)
-        NSGraphicsContext.restoreGraphicsState()
-        guard let png=rep.representation(using:.png, properties:[:]) else { throw fail("无法编码 PDF 框选截图") }
+        let (png, pageCrop) = try renderPDFBox(box, on: page, displayBox: .cropBox)
         let saved=try storeShotData(png)
         let file=saved["file"] as? String ?? ""
-        let pageCrop=crop.applying(tr.inverted())
         let rawCap=(page.selection(for:pageCrop)?.string ?? "").replacingOccurrences(of:"\\s+", with:" ", options:.regularExpression).trimmingCharacters(in:.whitespacesAndNewlines)
         return (file, String(rawCap.prefix(80)))
     }
