@@ -39,7 +39,7 @@ fi
 cp build/AppIcon.icns "$r"
 touch build/empty
 echo '{"version":0,"roots":[{"type":"file","name":"/Library/Developer/CommandLineTools/usr/include/swift/bridging.modulemap","external-contents":"'"$PWD"'/build/empty"}]}' > build/overlay.yaml
-swiftc -vfsoverlay "$PWD/build/overlay.yaml" -module-cache-path "$PWD/build/modules" main.swift Reading.swift Publishing.swift Docx.swift ${flags[@]-} -o "$root/MacOS/Shelf"
+swiftc -vfsoverlay "$PWD/build/overlay.yaml" -module-cache-path "$PWD/build/modules" main.swift Reading.swift Publishing.swift Docx.swift Imports.swift ${flags[@]-} -o "$root/MacOS/Shelf"
 touch "$app"
 codesign --force --sign - "$app"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$PWD/$app" >/dev/null 2>&1 || true

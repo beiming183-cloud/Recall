@@ -183,9 +183,9 @@ func add(_ url:URL) throws -> Dict {
             if ListeningPack.isListeningPack(bytes) { kind = "audio" }
         }
     }
-    let id = digest(bytes), dst = try source(id)
-    if !fm.fileExists(atPath:dst.path){try bytes.write(to:dst,options:.atomic)}
-    return ["id":id,"title":url.deletingPathExtension().lastPathComponent,"kind":kind,"course":"其他资料"]
+    let stored = try ShelfImport.store(bytes, digest: digest, source: source)
+    return ["id": stored.id, "fileHash": stored.fileHash, "title": url.deletingPathExtension().lastPathComponent,
+            "kind": kind, "course": "其他资料"]
 }
 class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
     var web:StudyWebView!
