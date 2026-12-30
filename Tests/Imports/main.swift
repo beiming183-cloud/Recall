@@ -97,3 +97,28 @@ for line in [
 check(ShelfImport.normalizePathLine("  ") == nil, "ignore blank lines")
 check(ShelfImport.normalizePathLine("[空](<>)") == nil, "ignore empty link targets")
 print("Local path checks passed")
+
+func checkQuote(_ pages: [String], _ quote: String, _ hint: Int?, _ prefix: String, _ suffix: String,
+                _ expectedPage: Int, _ selected: String, last: Bool = true) {
+    let match = PDFQuote(quote, prefix: prefix, suffix: suffix)
+        .locate(pageCount: pages.count, pageHint: hint) { pages[$0 - 1] }
+    let target = pages[expectedPage - 1] as NSString
+    let span = target.range(of: selected, options: last ? .backwards : [])
+    check(match?.page == expectedPage && match?.range == span, "match \(quote) on page \(expectedPage) at \(span)")
+}
+
+let repeated = ["先看容量甲，再看容量乙。"]
+for hint in [1, nil] {
+    checkQuote(repeated, "容量", hint, "再看", "乙", 1, "容量")
+}
+checkQuote(repeated, "容量", nil, "", "", 1, "容量", last: false)
+checkQuote(["A peak voltage low B peak\n  voltage high"], "PEAK voltage", 1, "B ", " high", 1, "peak\n  voltage")
+checkQuote(["一号🔬 记录A 二号🔬\n记录B"], "🔬 记录", 1, "二号", "B", 1, "🔬\n记录")
+checkQuote(["左容量甲", "右容量乙"], "容量", 1, "右", "乙", 2, "容量")
+checkQuote(["左容量甲", "右容量乙"], "容量", 2, "", "", 2, "容量")
+checkQuote(["容量甲", "容量甲"], "容量", 2, "", "甲", 2, "容量")
+checkQuote(["能能能量"], "能能", nil, "", "量", 1, "能能")
+let noQuote = PDFQuote("缺失", prefix: "", suffix: "")
+check(noQuote.locate(pageCount: 0, pageHint: 1) { _ in nil } == nil, "empty PDF has no match")
+check(noQuote.locate(pageCount: 1, pageHint: 99) { _ in "其他内容" } == nil, "missing quote has no match")
+print("PDF quote checks passed")

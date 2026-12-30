@@ -360,29 +360,6 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         let rawCap=(page.selection(for:pageCrop)?.string ?? "").replacingOccurrences(of:"\\s+", with:" ", options:.regularExpression).trimmingCharacters(in:.whitespacesAndNewlines)
         return (file, String(rawCap.prefix(80)))
     }
-    private func collapseWhitespace(_ s:String)->(text:String, map:[Int]) {
-        var out=""
-        var map:[Int]=[]
-        var prevSpace=false
-        let utf16=Array(s.utf16)
-        for (i, u) in utf16.enumerated() {
-            let isSpace=(u == 32 || u == 9 || u == 10 || u == 13 || u == 0x00A0 || u == 0x3000)
-            if isSpace {
-                if !prevSpace && !out.isEmpty {
-                    out.append(" ")
-                    map.append(i)
-                }
-                prevSpace=true
-            } else {
-                if let sc=UnicodeScalar(u) {
-                    out.append(Character(sc))
-                    map.append(i)
-                }
-                prevSpace=false
-            }
-        }
-        return (out, map)
-    }
     private func partsFromPDFSelection(_ sel:PDFSelection, pdf:PDFDocument)->(page:Int, parts:[Dict])? {
         var parts:[Dict]=[]
         var firstPage=0
@@ -399,57 +376,18 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         return parts.isEmpty ? nil : (firstPage, parts)
     }
     private func locatePDFQuote(pdf:PDFDocument, quote:String, pageHint:Int?, prefix:String, suffix:String)->(page:Int, parts:[Dict])? {
-        let trimmed=quote.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        func matchOnPage(_ pno:Int)->(page:Int, parts:[Dict])? {
-            guard pno >= 1 && pno <= pdf.pageCount, let pg=pdf.page(at:pno - 1), let text=pg.string, !text.isEmpty else { return nil }
-            let ns=text as NSString
-            let direct=ns.range(of:trimmed, options:[.caseInsensitive])
-            if direct.location != NSNotFound, let sel=pg.selection(for:direct), let res=partsFromPDFSelection(sel, pdf:pdf) {
-                return res
-            }
-            let normDoc=collapseWhitespace(text)
-            let normQ=collapseWhitespace(trimmed).text
-            guard !normQ.isEmpty else { return nil }
-            let nns=normDoc.text as NSString
-            let hit=nns.range(of:normQ, options:[.caseInsensitive])
-            if hit.location != NSNotFound && hit.location + hit.length <= normDoc.map.count {
-                let lo=normDoc.map[hit.location]
-                let hi=normDoc.map[hit.location + hit.length - 1] + 1
-                if hi > lo && hi <= ns.length,
-                   let sel=pg.selection(for:NSRange(location:lo, length:hi - lo)),
-                   let res=partsFromPDFSelection(sel, pdf:pdf) {
-                    return res
-                }
-            }
-            return nil
+        let trimmed = quote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, pdf.pageCount > 0 else { return nil }
+        let query = PDFQuote(trimmed, prefix: prefix, suffix: suffix)
+        if let hit = query.locate(pageCount: pdf.pageCount, pageHint: pageHint, textAt: { pdf.page(at: $0 - 1)?.string }),
+           let page = pdf.page(at: hit.page - 1), NSMaxRange(hit.range) <= page.numberOfCharacters,
+           let selection = page.selection(for: hit.range),
+           let result = partsFromPDFSelection(selection, pdf: pdf) {
+            return result
         }
-        if let hint=pageHint, let res=matchOnPage(hint) { return res }
-        let hits=pdf.findString(trimmed, withOptions:[.caseInsensitive])
-        if !hits.isEmpty {
-            var bestSel=hits[0]
-            if !prefix.isEmpty || !suffix.isEmpty {
-                var bestScore = -1
-                for h in hits {
-                    guard let pg=h.pages.first, let full=pg.string else { continue }
-                    let r=(full as NSString).range(of:h.string ?? trimmed, options:[.caseInsensitive])
-                    var score=0
-                    if r.location != NSNotFound {
-                        let preLo=max(0, r.location - 40)
-                        let pre=(full as NSString).substring(with:NSRange(location:preLo, length:r.location - preLo))
-                        let sufEnd=min((full as NSString).length, r.location + r.length + 40)
-                        let suf=(full as NSString).substring(with:NSRange(location:r.location + r.length, length:sufEnd - (r.location + r.length)))
-                        if !prefix.isEmpty && pre.contains(prefix.suffix(min(12, prefix.count))) { score += 2 }
-                        if !suffix.isEmpty && suf.contains(suffix.prefix(min(12, suffix.count))) { score += 2 }
-                    }
-                    if let hint=pageHint, pdf.index(for:pg) + 1 == hint { score += 1 }
-                    if score > bestScore { bestScore=score; bestSel=h }
-                }
-            }
-            if let res=partsFromPDFSelection(bestSel, pdf:pdf) { return res }
-        }
-        for pno in 1...pdf.pageCount {
-            if let res=matchOnPage(pno) { return res }
+        // Keep PDFKit's native search for text not represented by a single page string.
+        for selection in pdf.findString(trimmed, withOptions: [.caseInsensitive]) {
+            if let result = partsFromPDFSelection(selection, pdf: pdf) { return result }
         }
         return nil
     }
