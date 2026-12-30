@@ -756,6 +756,44 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     await p.waitForFunction(() =>
       [...document.querySelectorAll('#notes img.noteThumb')].filter(img => img.naturalWidth > 0).length === 2)
 
+    // An inbox update can arrive while the note form is holding its old object.
+    const editing = await frame.locator('p mark').getAttribute('data-shelf')
+    await p.click(`#notes [data-note="${editing}"]`)
+    await p.fill('#text', '手动补充')
+    queuedInbox = [{ docId: 'plain', items: [{ ...repeated[1], text: '后台更新' }] }]
+    await p.evaluate(() => window.nativeAction('aiInbox', {}))
+    await p.waitForFunction(() => db.notes.some(n => n.text === '后台更新'))
+    await p.click('#ok')
+    await p.waitForFunction(() => !$('modal').open && !finishNoteEdit)
+    const savedText = id => p.evaluate(async id => {
+      await window.flushShelf(true)
+      return (await api('load')).notes.find(n => n.id === id)?.text
+    }, id)
+    assert.equal(await savedText(editing), '手动补充', 'save must edit the current note object')
+    await p.click('#undo')
+    assert.equal(await savedText(editing), '后台更新')
+    await p.click('#redo')
+    assert.equal(await savedText(editing), '手动补充')
+
+    // Editing only tags must not roll the incoming text back. If a whole
+    // batch disappears, keep the user's unsaved draft as an independent note.
+    await p.click(`#notes [data-note="${editing}"]`)
+    await p.fill('#tagInput', '期末')
+    queuedInbox = [{ docId: 'plain', items: [{ ...repeated[1], text: '新版正文' }] }]
+    await p.evaluate(() => window.pollAiInbox())
+    await p.click('#ok')
+    await p.waitForFunction(() => !finishNoteEdit)
+    assert.equal(await savedText(editing), '新版正文')
+    assert.deepEqual(await p.evaluate(id => db.notes.find(n => n.id === id).tags, editing), ['期末'])
+    await p.click(`#notes [data-note="${editing}"]`)
+    await p.fill('#text', '单独保留')
+    queuedInbox = [{ docId: 'plain', replaceBatch: true, items: [repeated[0]] }]
+    await p.evaluate(() => window.pollAiInbox())
+    await p.click('#ok')
+    await p.waitForFunction(() => !finishNoteEdit)
+    assert.equal(await savedText(editing), '单独保留')
+    assert.equal(await p.evaluate(id => db.notes.find(n => n.id === id).source, editing), undefined)
+
     assert.deepEqual(errors, [], 'no page errors: ' + errors.join('; '))
     console.log('Unified interactive+annotation & AI inbox passed all checks')
   } finally {

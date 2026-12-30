@@ -970,15 +970,45 @@ async function edit(n, isNew = false, focusTag = false) {
   finishNoteEdit = null
   fields.onpaste = null
   if (!ok) return
+  let text = ta.value.trim()
+  const tagInput = $('tagInput')
+  let tags = parseTags(tagInput.value)
+  const keepTint = fields.querySelector?.('.keepBoxTint')
+  if (!isNew && n.source === 'ai' && !db.notes.includes(n)) {
+    // The inbox can replace this object while the editor is open. Apply only
+    // the user's changes, leaving the latest version available to Undo.
+    const signature = aiItemSig(n)
+    const current = db.notes.find(x => x.id === n.id) || db.notes.find(x =>
+      x.doc === n.doc && x.source === 'ai' && x.aiBatch === n.aiBatch && aiItemSig(x) === signature)
+    const sameText = ta.value === ta.defaultValue
+    const sameTags = tagInput.value === tagInput.defaultValue
+    const sameImage = draftImage === (n.image || '')
+    const sameMastery = draftMastery === (n.mastery || '')
+    if (sameText && sameTags && sameImage && sameMastery &&
+        (!keepTint || keepTint.checked === keepTint.defaultChecked)) return
+    if (current) {
+      n = current
+      if (sameText) text = n.text || ''
+      if (sameTags) tags = n.tags || []
+      if (sameImage) draftImage = n.image || ''
+      if (sameMastery) draftMastery = n.mastery || ''
+    } else {
+      // The entire batch was replaced and no longer includes this quote.
+      n = { ...n }
+      delete n.source
+      delete n.aiBatch
+      isNew = true
+      notify('原标注已被替换，修改已保留为手动笔记')
+    }
+  }
   checkpoint(n.doc, n.id)
-  n.text = $('text').value.trim()
-  n.tags = parseTags($('tagInput').value)
+  n.text = text
+  n.tags = tags
   if (!isTextbox) {
     if (draftImage) n.image = draftImage
     else delete n.image
     if (draftMastery) n.mastery = draftMastery
     else delete n.mastery
-    const keepTint = fields.querySelector?.('.keepBoxTint')
     if (n.box && keepTint) {
       n.style = keepTint.checked
         ? n.style === 'none'
