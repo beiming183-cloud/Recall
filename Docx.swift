@@ -2113,6 +2113,13 @@ func convertMarkdownToHTML(_ url: URL) throws -> Data {
     var i = 0
     var hIdx = 0
 
+    func headingLevel(_ line: String) -> Int? {
+        let count = line.prefix(7).prefix { $0 == "#" }.count
+        guard (1...6).contains(count) else { return nil }
+        let rest = line.dropFirst(count)
+        guard rest.isEmpty || rest.first == " " || rest.first == "\t" else { return nil }
+        return count
+    }
     func isTableSep(_ line: String) -> Bool {
         let t = line.trimmingCharacters(in: .whitespaces)
         guard t.contains("|") && t.contains("-") else { return false }
@@ -2147,18 +2154,12 @@ func convertMarkdownToHTML(_ url: URL) throws -> Data {
         }
 
         // Heading #..######
-        if trimmed.hasPrefix("#") {
-            let hashes = trimmed.prefix { $0 == "#" }
-            if hashes.count >= 1 && hashes.count <= 6 {
-                let rest = trimmed.dropFirst(hashes.count)
-                if rest.isEmpty || rest.first == " " || rest.first == "\t" {
-                    hIdx += 1
-                    let textPart = rest.trimmingCharacters(in: .whitespaces)
-                    body += "<h\(hashes.count) id=\"md-h-\(hIdx)\">\(renderMarkdownInline(textPart))</h\(hashes.count)>\n"
-                    i += 1
-                    continue
-                }
-            }
+        if let level = headingLevel(trimmed) {
+            hIdx += 1
+            let textPart = trimmed.dropFirst(level).trimmingCharacters(in: .whitespaces)
+            body += "<h\(level) id=\"md-h-\(hIdx)\">\(renderMarkdownInline(textPart))</h\(level)>\n"
+            i += 1
+            continue
         }
 
         // Horizontal rule
@@ -2246,20 +2247,19 @@ func convertMarkdownToHTML(_ url: URL) throws -> Data {
             continue
         }
 
-        // Paragraph
-        var plines: [String] = []
+        // No block matched. Always consume the first line, including literal hashtags.
+        var plines = [renderMarkdownInline(trimmed)]
+        i += 1
         while i < lines.count {
             let pt = lines[i].trimmingCharacters(in: .whitespaces)
-            if pt.isEmpty || pt.hasPrefix("#") || pt.hasPrefix("```") || pt.hasPrefix(">") ||
+            if pt.isEmpty || headingLevel(pt) != nil || pt.hasPrefix("```") || pt.hasPrefix(">") ||
                 pt.hasPrefix("- ") || pt.hasPrefix("* ") || pt.hasPrefix("+ ") ||
                 pt == "---" || pt == "***" || pt == "___" { break }
             if pt.contains("|"), i + 1 < lines.count, isTableSep(lines[i + 1]) { break }
             plines.append(renderMarkdownInline(pt))
             i += 1
         }
-        if !plines.isEmpty {
-            body += "<p>\(plines.joined(separator: "<br>"))</p>\n"
-        }
+        body += "<p>\(plines.joined(separator: "<br>"))</p>\n"
     }
     return wrapLightHTML(title: title, body: body)
 }

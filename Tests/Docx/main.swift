@@ -392,6 +392,13 @@ do {
     let mdBody = """
     # 动态规划复习
 
+    #复习
+    ####### 标题
+    正文
+    ######\t小节
+    下一行
+    ##标签
+
     - **状态定义**：`dp[i]`
     - *转移方程*：[参考资料](https://example.com)
 
@@ -410,6 +417,10 @@ do {
     check(mdHTML.contains("<strong>状态定义</strong>") && mdHTML.contains("<code>dp[i]</code>"), "MD renders bold & inline code")
     check(mdHTML.contains("<table><thead><tr><th>算法</th><th>复杂度</th></tr></thead>"), "MD renders GFM table")
     check(mdHTML.contains("<pre><code class=\"language-python\">"), "MD renders fenced code block")
+
+    check(mdHTML.contains("<p>#复习<br>####### 标题<br>正文</p>"), "MD keeps non-heading hash lines as text")
+    check(mdHTML.contains("<h6 id=\"md-h-2\">小节</h6>"), "MD recognizes a tab-separated heading after hash text")
+    check(mdHTML.contains("<p>下一行<br>##标签</p>"), "MD keeps hashtags inside paragraphs")
 
     // 4c. PPTX -> 2-page 16:9 vector PDF via renderPptxForPDF + DocxPDFJob
     let pptPresXML = """
