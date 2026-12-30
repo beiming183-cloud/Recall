@@ -421,6 +421,14 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>çº¯é
     await p.click('#undo')
     assert.deepEqual(await aiTexts(), updatedTexts, 'one undo restores a replaced batch in order')
 
+    // A valid empty replacement means the producer found no remaining marks;
+    // it must clear that batch instead of leaving stale highlights forever.
+    queuedInbox = [{ docId: 'quiz', batch: 'exam-prep-1', replaceBatch: true, items: [] }]
+    await p.evaluate(() => window.pollAiInbox())
+    assert.deepEqual(await aiTexts(), [], 'empty replacement clears the old AI batch')
+    await p.click('#undo')
+    assert.deepEqual(await aiTexts(), updatedTexts, 'undo restores an empty replacement')
+
     await p.click('#notes .clearAiBtn')
     await p.click('#ok')
     await p.waitForFunction(() => db.notes.filter((n) => n.source === 'ai').length === 0)

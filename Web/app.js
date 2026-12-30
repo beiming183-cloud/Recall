@@ -409,13 +409,14 @@ function applyAiAnnotationPacks(packs) {
   if (!Array.isArray(packs) || !packs.length) return { added: 0, updated: 0, docs: [] }
   const touchedDocs = new Set()
   let added = 0,
-    updated = 0
+    updated = 0,
+    removedCount = 0
   const nowBase = Date.now()
   let seq = 0
   for (const pack of packs) {
     const docId = String(pack?.docId || '')
     const doc = db.docs.find((d) => d.id === docId && !d.removed)
-    if (!doc || !Array.isArray(pack.items) || !pack.items.length) continue
+    if (!doc || !Array.isArray(pack.items) || (!pack.items.length && !pack.replaceBatch)) continue
     const batch = String(pack.batch || 'ai').slice(0, 80)
     // Parse before replacing anything. An incomplete replacement must not
     // discard the previous batch or leave an empty undo entry.
@@ -554,6 +555,7 @@ function applyAiAnnotationPacks(packs) {
     )
     added += additions.size
     updated += edits.size
+    removedCount += removed.size
     touchedDocs.add(docId)
   }
   const docs = [...touchedDocs]
@@ -569,6 +571,7 @@ function applyAiAnnotationPacks(packs) {
     const parts = []
     if (added) parts.push(`新增 ${added} 条`)
     if (updated) parts.push(`更新 ${updated} 条`)
+    if (removedCount) parts.push(`移除 ${removedCount} 条`)
     if (parts.length) notify(`已导入 AI 标注（${parts.join('，')}）`)
   }
   return { added, updated, docs }
