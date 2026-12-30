@@ -199,11 +199,9 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
     var notePackHashes=[String:String]()
     var htmlWatcher:DispatchSourceFileSystemObject?
     var watchedDocID=""
-    var watchedFD:Int32 = -1
     var watchedStamp=""
     var watchDebounce:DispatchWorkItem?
     var inboxWatcher:DispatchSourceFileSystemObject?
-    var inboxFD:Int32 = -1
     var inboxDebounce:DispatchWorkItem?
     private static let packInkNames=["黄色","绿色","蓝色","粉色","红色","橙色","紫色","青色"]
     private func fileStamp(_ url:URL)->String {
@@ -212,10 +210,11 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         let size=(attrs[.size] as? NSNumber)?.int64Value ?? 0
         return "\(Int64(mtime * 1000)):\(size)"
     }
+    // Each dispatch source owns its descriptor until its cancel handler runs.
+    // A second stop must not close a number already reused by another watcher.
     func stopWatchingHTML(){
         watchDebounce?.cancel();watchDebounce=nil
         if let src=htmlWatcher { htmlWatcher=nil; src.cancel() }
-        else if watchedFD >= 0 { close(watchedFD); watchedFD = -1 }
         watchedDocID="";watchedStamp=""
     }
     func watchHTML(id:String){
@@ -229,7 +228,6 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         guard watchedDocID == id else { return }
         let fd=open(url.path, O_EVTONLY)
         guard fd >= 0 else { return }
-        watchedFD=fd
         let src=DispatchSource.makeFileSystemObjectSource(fileDescriptor:fd, eventMask:[.write,.rename,.delete,.attrib,.extend], queue:storage)
         src.setEventHandler { [weak self] in
             guard let self=self else { return }
@@ -267,14 +265,12 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
     func stopWatchingInbox(){
         inboxDebounce?.cancel();inboxDebounce=nil
         if let src=inboxWatcher { inboxWatcher=nil; src.cancel() }
-        else if inboxFD >= 0 { close(inboxFD); inboxFD = -1 }
     }
     func watchInbox(){
         stopWatchingInbox()
         try? fm.createDirectory(at:inboxDir, withIntermediateDirectories:true)
         let fd=open(inboxDir.path, O_EVTONLY)
         guard fd >= 0 else { return }
-        inboxFD=fd
         let src=DispatchSource.makeFileSystemObjectSource(fileDescriptor:fd, eventMask:[.write,.rename,.extend,.attrib], queue:storage)
         src.setEventHandler { [weak self] in
             guard let self=self else { return }
@@ -288,9 +284,8 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
             self.inboxDebounce=work
             self.storage.asyncAfter(deadline:.now()+0.25, execute:work)
         }
-        src.setCancelHandler { [weak self] in
+        src.setCancelHandler {
             close(fd)
-            if self?.inboxFD == fd { self?.inboxFD = -1 }
         }
         inboxWatcher=src
         src.resume()
@@ -1068,6 +1063,7 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
         if !ready || closed {stopWatchingHTML();stopWatchingInbox();return .terminateNow}
         if quitting {return .terminateLater}
+        let previousDoc = watchedDocID, previousStamp = watchedStamp
         stopWatchingHTML()
         stopWatchingInbox()
         quitting=true
@@ -1078,6 +1074,20 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                 let a=NSAlert();a.messageText="未能保存最新进度";a.informativeText="可以返回书架重试，或放弃未保存的改动并退出。"
                 a.addButton(withTitle:"返回");a.addButton(withTitle:"仍然退出")
                 ok=a.runModal() == .alertSecondButtonReturn
+            }
+            if !ok {
+                // The user chose to keep working. Resume both watchers and
+                // pick up changes made while the save prompt was open.
+                self.watchInbox()
+                self.emit("aiInbox", [:])
+                if self.watchedDocID.isEmpty && !previousDoc.isEmpty {
+                    self.watchHTML(id: previousDoc)
+                    if self.watchedDocID == previousDoc && self.watchedStamp != previousStamp {
+                        self.dynamicTracks.removeValue(forKey: previousDoc)
+                        self.htmlCache.removeAllObjects()
+                        self.emit("htmlChanged", ["doc": previousDoc])
+                    }
+                }
             }
             self.quitting=false;self.closed=ok;sender.reply(toApplicationShouldTerminate:ok)
         }
