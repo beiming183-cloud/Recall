@@ -1982,8 +1982,11 @@ function htmlReader(b) {
           el.dataset.shelf = n.id
         }
       }
-      const r = n.range
-      if (!r?.raw) continue
+      if (!n.range?.raw) continue
+      // Imported ranges use zero as a placeholder. A repeated quote at the
+      // start of the document must not bypass the supplied context.
+      const r = n.source === 'ai' && n.range.start === 0 &&
+        (n.range.prefix || n.range.suffix) ? { ...n.range, start: -1 } : n.range
       let nodes = null,
         hit = null
       const root = lookup(r.root)

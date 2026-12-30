@@ -90,7 +90,7 @@ const quizHTML = `<!doctype html>
 </body>
 </html>`
 
-const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯静态页</title></head><body><h1>普通文档</h1><p>没有脚本。</p></body></html>`
+const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯静态页</title></head><body><h1>普通文档</h1><p>普通练习没有脚本。</p></body></html>`
 
 ;(async () => {
   const browser = await chromium.launch({
@@ -666,6 +666,40 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     })
     assert.deepEqual(copies, [[false, false], [false, false], [false, false], [true, true]])
     await p.click('#cancel')
+
+    // Two annotations can quote the same word at different locations. A
+    // subsequent delivery should update only its own occurrence.
+    await p.click('#back')
+    await p.click('[data-open="plain"]')
+    await p.waitForFunction(() => ctx?.ready)
+    const repeated = [
+      { quote: '普通', suffix: '文档', text: '标题' },
+      { quote: '普通', suffix: '练习', text: '正文' },
+    ]
+    const positions = [15, 81].map(x => ({
+      quote: '普通', page: 1, text: '位置' + x,
+      parts: [{ num: 1, x, y: 110, w: 24, h: 12 }],
+    }))
+    await p.evaluate(() => db.docs.push({ id: 'fixture', kind: 'pdf', title: '测试页' }))
+    for (const items of [repeated, [{ ...repeated[1], text: '订正正文' }]]) {
+      queuedInbox = [{ docId: 'plain', items }, { docId: 'fixture', items: positions }]
+      await p.evaluate(() => window.pollAiInbox())
+    }
+    await p.evaluate(() => window.flushShelf(true))
+    const byDoc = await p.evaluate(async () => {
+      const { notes } = await api('load')
+      return ['plain', 'fixture'].map(id => notes.filter(n => n.doc === id).map(n => n.text).sort())
+    })
+    assert.deepEqual(byDoc, [['标题', '订正正文'], ['位置15', '位置81']])
+    assert.equal(await frame.locator('h1 mark').getAttribute('title'), '标题')
+    assert.equal(await frame.locator('p mark').getAttribute('title'), '订正正文')
+    await p.click('#undo')
+    assert.equal(await frame.locator('p mark').getAttribute('title'), '正文')
+    await p.click('#redo')
+    await p.click('#back')
+    await p.click('[data-open="plain"]')
+    await p.waitForFunction(() => ctx?.ready)
+    assert.equal(await frame.locator('p mark').getAttribute('title'), '订正正文')
 
     assert.deepEqual(errors, [], 'no page errors: ' + errors.join('; '))
     console.log('Unified interactive+annotation & AI inbox passed all checks')

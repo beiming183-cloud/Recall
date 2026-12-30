@@ -397,8 +397,13 @@ function aiItemSig(n) {
   const b = n.box
     ? `${n.box.x.toFixed(3)},${n.box.y.toFixed(3)},${n.box.w.toFixed(3)},${n.box.h.toFixed(3)}`
     : ''
-  const ab = n.aiBox ? `${n.aiBox.selector || ''}|${n.aiBox.quote || ''}` : ''
-  return [n.doc, n.style || '', n.num || 0, (n.quote || '').slice(0, 120), b, ab].join('\u0001')
+  // Repeated words need their HTML context or PDF location to stay distinct.
+  return JSON.stringify([
+    n.doc, n.style || '', n.num || 0, n.quote || '', b,
+    n.aiBox?.selector, n.aiBox?.quote,
+    n.range?.prefix || '', n.range?.suffix || '',
+    Array.isArray(n.parts) ? n.parts.map(p => [p?.num, p?.x, p?.y, p?.w, p?.h]) : null,
+  ])
 }
 function applyAiAnnotationPacks(packs) {
   if (!Array.isArray(packs) || !packs.length) return { added: 0, updated: 0, docs: [] }
