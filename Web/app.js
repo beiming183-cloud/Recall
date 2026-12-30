@@ -387,6 +387,9 @@ function aiBadgeHTML(n) {
 function parseAiColor(v) {
   if (Number.isInteger(v) && v >= 0 && v < palette.length) return v
   const s = String(v ?? '').trim().toLowerCase()
+  const numeric = Number(s)
+  if (Number.isInteger(numeric) && numeric >= 0 && numeric < palette.length)
+    return numeric
   const idx = inkNames.findIndex((name) => name === s || name.replace('色', '') === s)
   if (idx >= 0) return idx
   const en = ['yellow', 'green', 'blue', 'pink', 'red', 'orange', 'purple', 'cyan']

@@ -352,7 +352,7 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
             type: 'box',
             selector: '#summaryCard',
             quote: '高频考点总结',
-            color: '橙色',
+            color: '5',
             text: 'AI 框选了整张考点卡片',
           },
         ],
@@ -362,6 +362,7 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     await p.waitForFunction(() => db.notes.filter((n) => n.source === 'ai').length === 2)
     assert.equal(await frame.locator('mark[data-shelf]').count(), 2, 'manual + AI text highlights both rendered')
     assert.equal(await frame.locator('#summaryCard.shelf-ai-box[data-shelf]').count(), 1, 'AI box selector outlined')
+    assert.equal(await frame.locator('#summaryCard.shelf-ai-box').getAttribute('data-color'), '5', 'string color index is preserved')
     const boxStyle = await frame.locator('#summaryCard').evaluate((el) => {
       const cs = el.ownerDocument.defaultView.getComputedStyle(el)
       return { outlineStyle: cs.outlineStyle, bg: cs.backgroundColor }
