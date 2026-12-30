@@ -47,4 +47,39 @@ enum ShelfImport {
         try fm.moveItem(at: url, to: dst)
         return dst
     }
+
+    static func normalizePathLine(_ rawLine: String) -> URL? {
+        let fm = FileManager.default
+        var s = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { return nil }
+        if let marker = s.first, "-*•".contains(marker), s.dropFirst().first?.isWhitespace == true {
+            s = String(s.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        if let open = s.range(of: "]("), s.hasPrefix("["), s.hasSuffix(")") {
+            s = String(s[open.upperBound..<s.index(before: s.endIndex)]).trimmingCharacters(in: .whitespaces)
+        }
+        // Markdown destinations with spaces can be wrapped in <...>.
+        while s.count >= 2, let first = s.first, let last = s.last,
+              (first == "<" && last == ">") || (first == last && "\"'`".contains(first)) {
+            s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+        }
+        if s.isEmpty { return nil }
+        if s.lowercased().hasPrefix("file://") {
+            if let u = URL(string: s), u.isFileURL { return u.standardizedFileURL }
+            let stripped = String(s.dropFirst("file://".count))
+            let decoded = stripped.removingPercentEncoding ?? stripped
+            return URL(fileURLWithPath: (decoded as NSString).expandingTildeInPath).standardizedFileURL
+        }
+        let expanded = (s as NSString).expandingTildeInPath
+        if fm.fileExists(atPath: expanded) {
+            return URL(fileURLWithPath: expanded).standardizedFileURL
+        }
+        if expanded.contains("\\") {
+            let unescaped = expanded.replacingOccurrences(of: #"\\(.)"#, with: "$1", options: .regularExpression)
+            if fm.fileExists(atPath: unescaped) {
+                return URL(fileURLWithPath: unescaped).standardizedFileURL
+            }
+        }
+        return URL(fileURLWithPath: expanded).standardizedFileURL
+    }
 }

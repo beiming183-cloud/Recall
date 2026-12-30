@@ -956,39 +956,6 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         step(0)
     }
     private static let supportedImportExts: Set<String> = ["html","htm","pdf","docx","pptx","ppt","md","markdown","txt"]
-    private func normalizePathLine(_ rawLine: String) -> URL? {
-        var s = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.isEmpty { return nil }
-        for prefix in ["- ", "* ", "• "] {
-            if s.hasPrefix(prefix) {
-                s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-            }
-        }
-        if let open = s.range(of: "]("), s.hasPrefix("["), s.hasSuffix(")") {
-            s = String(s[open.upperBound..<s.index(before: s.endIndex)]).trimmingCharacters(in: .whitespaces)
-        }
-        while s.count >= 2 && ((s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")) || (s.hasPrefix("`") && s.hasSuffix("`"))) {
-            s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
-        }
-        if s.isEmpty { return nil }
-        if s.lowercased().hasPrefix("file://") {
-            if let u = URL(string: s), u.isFileURL { return u.standardizedFileURL }
-            let stripped = String(s.dropFirst("file://".count))
-            let decoded = stripped.removingPercentEncoding ?? stripped
-            return URL(fileURLWithPath: (decoded as NSString).expandingTildeInPath).standardizedFileURL
-        }
-        let expanded = (s as NSString).expandingTildeInPath
-        if fm.fileExists(atPath: expanded) {
-            return URL(fileURLWithPath: expanded).standardizedFileURL
-        }
-        if expanded.contains("\\") {
-            let unescaped = expanded.replacingOccurrences(of: #"\\(.)"#, with: "$1", options: .regularExpression)
-            if fm.fileExists(atPath: unescaped) {
-                return URL(fileURLWithPath: unescaped).standardizedFileURL
-            }
-        }
-        return URL(fileURLWithPath: expanded).standardizedFileURL
-    }
     func importFiles(_ urls:[URL]) {
         let accepted=urls.filter{
             var isDir: ObjCBool = false
@@ -1426,7 +1393,7 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                 guard let rawText = m["text"] as? String else { throw fail("请输入文件路径") }
                 let urls = rawText
                     .components(separatedBy: .newlines)
-                    .compactMap { normalizePathLine($0) }
+                    .compactMap { ShelfImport.normalizePathLine($0) }
                 guard !urls.isEmpty else { throw fail("未识别到有效的文件路径") }
                 var valid: [URL] = []
                 for u in urls {

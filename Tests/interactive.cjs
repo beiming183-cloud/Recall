@@ -143,7 +143,8 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
               if (m.cmd === 'keys') return true
               if (m.cmd === 'pollInbox') return window.drainMockInbox()
               if (m.cmd === 'importPaths') {
-                if (m.text !== '`/Users/demo/deep/dir/纯静态页.html`')
+                if (m.text !== '`/Users/demo/deep/dir/纯静态页.html`' &&
+                    m.text !== '- [讲义](</Users/demo/练习 1/纯静态页.html>)')
                   throw Error('unexpected import path: ' + m.text)
                 return [{ kind: 'html', id: 'plain', title: '纯静态页', course: '英语' }]
               }
@@ -197,6 +198,37 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
 
     assert.equal(await p.evaluate(() => bookProgress(docFor('plain')).pct), 100,
       'one-page document matches reader progress')
+
+    // Markdown wraps paths containing spaces in angle brackets.
+    const pastePath = text => p.evaluate(text => {
+      const data = new DataTransfer()
+      data.setData('text/plain', text)
+      const event = new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })
+      document.activeElement.dispatchEvent(event)
+      return event.defaultPrevented
+    }, text)
+    const link = '- [讲义](</Users/demo/练习 1/纯静态页.html>)'
+    await p.focus('#search')
+    assert.equal(await pastePath(link), false, 'do not intercept pasting into search')
+    await p.evaluate(() => document.activeElement.blur())
+    assert.equal(await pastePath('[站点](<https://example.com/练习.html>)'), false)
+    assert(await pastePath(link), 'recognize a bracketed local path on the shelf')
+    assert.equal(await p.inputValue('#pathInput'), link)
+    await p.click('#ok')
+    await p.waitForFunction(() => ctx?.ready)
+    assert.equal(await p.evaluate(() => book.id), 'plain')
+    await p.click('#back')
+
+    // Native drops arriving during the path dialog must wait, then open once.
+    await p.click('#addPath')
+    await p.evaluate(() => window.addImportedBooks([
+      { id: 'plain', kind: 'html', title: '纯静态页' },
+    ], true))
+    assert(await p.locator('#pathInput').isVisible())
+    await p.click('#cancel')
+    await p.waitForFunction(() => ctx?.ready && book.id === 'plain')
+    assert.equal(await p.evaluate(() => db.docs.filter(d => d.id === 'plain').length), 1)
+    await p.click('#back')
 
     // 1. No split #htmlMode button exists anywhere
     assert.equal(await p.locator('#htmlMode').count(), 0, '#htmlMode toggle removed')

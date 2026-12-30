@@ -1142,12 +1142,13 @@ function looksLikeFilePath(raw) {
     .split(/\r?\n/)
     .find((s) => s.trim())
   if (!line) return false
-  const cleaned = line
+  let cleaned = line
     .trim()
     .replace(/^[-*•]\s+/, '')
     .replace(/^\[[^\]]*\]\((.*)\)$/, '$1')
-    .replace(/^['"`]|['"`]$/g, '')
     .trim()
+  while (/^(?:<.*>|(['"`]).*\1)$/.test(cleaned))
+    cleaned = cleaned.slice(1, -1).trim()
   return (
     /^(?:\/|~\/|file:\/\/)/i.test(cleaned) &&
     /\.(?:html?|pdf|docx|pptx?|md|markdown|txt)$/i.test(cleaned)

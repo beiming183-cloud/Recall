@@ -83,3 +83,17 @@ check(try Data(contentsOf: one) == original, "first archived packet intact")
 check(try Data(contentsOf: two) == edited, "second archived packet intact")
 check(!fm.fileExists(atPath: packet.path), "only successfully moved packets leave the inbox")
 print("Annotation targeting and archive checks passed")
+
+let sample = root.appendingPathComponent("复习 1 (课件).html")
+try original.write(to: sample)
+let path = sample.path
+for line in [
+    path, "`\(path)`", "\"\(path)\"", "'\(path)'", "• [课件](\(sample.absoluteString))",
+    path.replacingOccurrences(of: " ", with: "\\ "),
+    "- [课件](<\(path)>)", "*\t[讲义](<\(sample.absoluteString)>)", "<\(sample.absoluteString)>",
+] {
+    check(ShelfImport.normalizePathLine(line)?.path == path, "resolve local path: \(line)")
+}
+check(ShelfImport.normalizePathLine("  ") == nil, "ignore blank lines")
+check(ShelfImport.normalizePathLine("[空](<>)") == nil, "ignore empty link targets")
+print("Local path checks passed")
