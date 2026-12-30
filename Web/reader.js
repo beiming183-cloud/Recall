@@ -3404,19 +3404,21 @@ function htmlReader(b) {
     },
     stop() {
       window.removeEventListener('message', onSandboxMessage)
-      // park() already released our watch. The active tab now owns it.
-      if (!audio && !parked) api('watchHTML', { id: '' }).catch(() => {})
+      // After park(), the foreground reader owns the watch and shared controls.
+      if (!parked) {
+        if (!audio) api('watchHTML', { id: '' }).catch(() => {})
+        closeHtmlFind(false)
+        if ($('htmlPrev')) $('htmlPrev').onclick = null
+        if ($('htmlNext')) $('htmlNext').onclick = null
+      }
       if (boxDrag) {
         boxDrag.el.remove()
         boxDrag = null
       }
-      closeHtmlFind(false)
       if (posFrame && w) {
         w.cancelAnimationFrame(posFrame)
         posFrame = 0
       }
-      if ($('htmlPrev')) $('htmlPrev').onclick = null
-      if ($('htmlNext')) $('htmlNext').onclick = null
       clearTimeout(settleZoom)
       if (zoomFrame) cancelAnimationFrame(zoomFrame)
       if (f._onOutsideMouseUp) {

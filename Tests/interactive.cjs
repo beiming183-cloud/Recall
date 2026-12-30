@@ -468,8 +468,21 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     await p.evaluate(() => stepTab(true))
     assert.equal(await frame.locator('#title').textContent(), '新版英语默写自测', 'parked file refreshed')
     assert.equal(await frame.locator('mark[data-shelf]').count(), 2)
-    await p.evaluate(() => closeTabById('plain'))
+    await p.click('#find')
+    await p.fill('#htmlFindText', 'thermodynamics')
+    await p.waitForFunction(() => $('htmlFindCount').textContent === '1/1')
+    await p.click('#tabsBar [data-close="plain"]')
     assert.equal(await p.evaluate(() => window.watchedDoc), 'quiz', 'closing a parked tab keeps active watcher')
+    assert(await p.locator('#htmlFind').isVisible(), 'closing a parked tab keeps find open')
+    assert.equal(await p.inputValue('#htmlFindText'), 'thermodynamics')
+    assert.equal(await p.textContent('#htmlFindCount'), '1/1')
+    await p.click('#htmlFindClose')
+    await frame.locator('body').evaluate(el => el.ownerDocument.defaultView.scrollTo(0, 0))
+    await p.waitForFunction(() => $('htmlPct').textContent === '0%')
+    await p.click('#htmlNext')
+    await p.waitForFunction(() => !$('htmlPrev').disabled)
+    await p.click('#htmlPrev')
+    await p.waitForFunction(() => $('htmlPct').textContent === '0%')
 
     // Simulate a native drag erasing an untagged textbox, an image-only
     // highlight and an entire annotated stroke in the same gesture.
