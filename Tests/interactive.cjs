@@ -118,7 +118,7 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     })
 
     await p.addInitScript(() => {
-      let data = {
+      let data = (window === window.top && JSON.parse(sessionStorage.getItem('fixtureShelf'))) || {
         docs: [
           { kind: 'html', id: 'quiz', title: '英语默写练习', course: '英语' },
           { kind: 'html', id: 'plain', title: '纯静态页', course: '英语' },
@@ -156,7 +156,13 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
                 await window.recordCopy(m.text)
                 return true
               }
-              if (m.cmd === 'loadShot') return window.readShots?.(m.files) || {}
+              if (m.cmd === 'loadShot') return window.readShots?.(m.files) ||
+                Object.fromEntries(m.files.map(f => [f, sessionStorage.getItem('fixtureShot-' + f)]))
+              if (m.cmd === 'saveShot') {
+                return new Promise((resolve, reject) => {
+                  window.shotWrites.push({ resolve, reject, dataURL: m.data })
+                })
+              }
               if (m.cmd === 'publish') {
                 window.published = m
                 return true
@@ -700,6 +706,55 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     await p.click('[data-open="plain"]')
     await p.waitForFunction(() => ctx?.ready)
     assert.equal(await frame.locator('p mark').getAttribute('title'), '订正正文')
+
+    // Hold the native attachment write across Save and Quit, then restore
+    // the mock shelf into a fresh page with no in-memory editor or shot cache.
+    await p.evaluate(() => { window.shotWrites = [] })
+    const pasteImage = async index => {
+      await p.evaluate(async () => {
+        const { dataURL } = await api('cropWebShot')
+        const bytes = Uint8Array.from(atob(dataURL.split(',')[1]), c => c.charCodeAt(0))
+        const data = new DataTransfer()
+        data.items.add(new File([bytes], '临时.png', { type: 'image/png' }))
+        $('text').dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+      })
+      await p.waitForFunction(i => window.shotWrites.length > i, index)
+    }
+    const finishImage = (index, key) => p.evaluate(({ index, key }) => {
+      const write = window.shotWrites[index]
+      const file = key.repeat(64) + '.png'
+      sessionStorage.setItem('fixtureShot-' + file, write.dataURL)
+      write.resolve({ file, dataURL: write.dataURL })
+    }, { index, key })
+    await p.click('#quick')
+    await p.fill('#text', '刚粘贴就保存')
+    await pasteImage(0)
+    await p.click('#ok')
+    assert(await p.locator('#modal').isVisible(), 'Save waits for the attachment')
+    await finishImage(0, '1')
+    await p.waitForFunction(() => !$('modal').open && db.notes.some(n => n.text === '刚粘贴就保存'))
+    await p.click('#quick')
+    await pasteImage(1)
+    await p.evaluate(() => { window.quit = window.finishSession() })
+    await p.evaluate(() => window.shotWrites[1].reject(Error('测试写入失败')))
+    assert.equal(await p.evaluate(() => window.quit), false, 'do not exit after an attachment failure')
+    assert(await p.locator('#text').isVisible(), 'failed write leaves the draft open')
+    await pasteImage(2)
+    await pasteImage(3)
+    await p.evaluate(() => { window.quit = window.finishSession() })
+    await finishImage(3, '2')
+    await finishImage(2, '3')
+    assert(await p.evaluate(() => window.quit))
+    await p.evaluate(async () => sessionStorage.setItem('fixtureShelf', JSON.stringify(await api('load'))))
+    await p.reload()
+    await p.waitForFunction(() => ctx?.ready && book.id === 'plain')
+    assert.deepEqual(await p.evaluate(() => db.notes.filter(n => n.doc === 'plain' && n.image)
+      .map(n => [n.text, n.image[0]])), [['', '2'], ['刚粘贴就保存', '1']])
+    assert.equal(await frame.locator('h1 mark').getAttribute('title'), '标题')
+    assert.equal(await frame.locator('p mark').getAttribute('title'), '订正正文')
+    await p.click('#panel')
+    await p.waitForFunction(() =>
+      [...document.querySelectorAll('#notes img.noteThumb')].filter(img => img.naturalWidth > 0).length === 2)
 
     assert.deepEqual(errors, [], 'no page errors: ' + errors.join('; '))
     console.log('Unified interactive+annotation & AI inbox passed all checks')

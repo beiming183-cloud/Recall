@@ -820,6 +820,18 @@ function refresh(added, opts) {
   } else home()
   schedule()
 }
+let finishNoteEdit
+async function savePastedShot(blob) {
+  const data = await new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(blob)
+  })
+  const saved = await api('saveShot', { data })
+  if (!saved?.file || !saved?.dataURL) throw Error('无法保存图片')
+  return saved
+}
 async function edit(n, isNew = false, focusTag = false) {
   editingID = n.id
   if (n.box && !n.image && isNew && book?.kind === 'pdf')
@@ -828,6 +840,7 @@ async function edit(n, isNew = false, focusTag = false) {
     await captureSelectionShot(n)
   if (n.image && !shotCache.has(n.image)) await ensureShots([n])
   const isTextbox = !!(n.frame && !n.symbol)
+  let pendingShot = null
   let draftImage = isTextbox ? '' : n.image || ''
   let draftMastery = isTextbox ? '' : n.mastery || ''
   const hideQuote =
@@ -890,6 +903,7 @@ async function edit(n, isNew = false, focusTag = false) {
   fields
     .querySelector?.('.removeShot')
     ?.addEventListener('click', () => {
+      pendingShot = null
       draftImage = ''
       syncShot()
     })
@@ -904,40 +918,58 @@ async function edit(n, isNew = false, focusTag = false) {
     }
   })
   if (shotBox) {
-    fields.onpaste = async (e) => {
-      const items = [...(e.clipboardData?.items || [])]
-      const imgItem = items.find((it) => it.type?.startsWith('image/'))
-      if (!imgItem) return
-      const blob = imgItem.getAsFile?.()
+    fields.onpaste = (e) => {
+      const item = [...(e.clipboardData?.items || [])].find(it => it.type?.startsWith('image/'))
+      const blob = item?.getAsFile?.()
       if (!blob) return
       e.preventDefault()
-      const dataURL = await new Promise((resolve) => {
-        const r = new FileReader()
-        r.onload = () => resolve(String(r.result || ''))
-        r.onerror = () => resolve('')
-        r.readAsDataURL(blob)
-      })
-      if (!dataURL.startsWith('data:image/')) return
-      try {
-        const saved = await api('saveShot', { data: dataURL })
-        if (saved?.file && saved?.dataURL) {
-          shotCache.set(saved.file, saved.dataURL)
-          draftImage = saved.file
-          syncShot()
-        }
-      } catch (err) {
+      // A newer paste, removal or cancellation supersedes an older write.
+      const write = savePastedShot(blob).then(saved => {
+        if (pendingShot !== write) return true
+        shotCache.set(saved.file, saved.dataURL)
+        draftImage = saved.file
+        syncShot()
+        return true
+      }).catch(err => {
+        if (pendingShot !== write) return true
         notify('粘贴图片失败：' + (err?.message || err))
-      }
+        return false
+      }).finally(() => {
+        if (pendingShot === write) pendingShot = null
+      })
+      pendingShot = write
     }
+  }
+  const submit = async () => {
+    while (pendingShot) {
+      if (!(await pendingShot)) return false
+    }
+    if (finishNoteEdit !== finish) return false
+    if ($('modal').open) {
+      if (isTextbox && !ta.value.trim()) {
+        notify('文本框需要文字')
+        return false
+      }
+      $('modal').close('yes')
+    }
+    return task
+  }
+  const finish = () => {
+    if (isNew && !ta.value.trim() && !$('tagInput').value.trim() &&
+        !draftImage && !draftMastery && !pendingShot) return true
+    return submit()
+  }
+  finishNoteEdit = finish
+  $('form').onsubmit = e => {
+    e.preventDefault()
+    return submit()
   }
   if (focusTag) $('tagInput')?.focus()
   const ok = await task
+  pendingShot = null
+  finishNoteEdit = null
   fields.onpaste = null
   if (!ok) return
-  if (isTextbox && !$('text').value.trim()) {
-    notify('文本框需要文字')
-    return
-  }
   checkpoint(n.doc, n.id)
   n.text = $('text').value.trim()
   n.tags = parseTags($('tagInput').value)
@@ -1077,10 +1109,7 @@ document.addEventListener('click', async (e) => {
 })
 let editingID
 window.finishSession = async () => {
-  if ($('modal').open && $('text') && $('text').value.trim()) {
-    $('ok').click()
-    await wait(90)
-  }
+  if (finishNoteEdit && !(await finishNoteEdit())) return false
   return window.flushShelf()
 }
 const pendingImports = []
