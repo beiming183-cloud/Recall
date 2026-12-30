@@ -155,6 +155,11 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
                 await window.recordCopy(m.text)
                 return true
               }
+              if (m.cmd === 'loadShot') return window.readShots?.(m.files) || {}
+              if (m.cmd === 'publish') {
+                window.published = m
+                return true
+              }
               if (m.cmd === 'cropWebShot') {
                 return {
                   file: 'a'.repeat(64) + '.png',
@@ -515,6 +520,72 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
       return [chunks.length, chunks.filter(n => n.image).length]
     })
     assert.deepEqual(split, [2, 1], 'splitting a stroke must not duplicate its attachment')
+
+    // Keep the thumbnail batch pending while the export loads another image.
+    for (const format of ['md', 'html', 'pdf']) {
+      const result = await p.evaluate(async format => {
+        const marks = ['c', 'd'].map(k => ({
+          doc: 'quiz', quote: '框选截图', image: k.repeat(64) + '.png',
+        }))
+        const { dataURL } = await api('cropWebShot')
+        const reads = []
+        let release
+        const blocked = new Promise(resolve => { release = resolve })
+        window.published = null
+        window.readShots = async files => {
+          reads.push(...files)
+          if (files.includes(marks[0].image)) await blocked
+          return Object.fromEntries(files.map(f => [f, dataURL]))
+        }
+        for (const n of marks) shotCache.delete(n.image)
+        const thumbnails = ensureShots([marks[0]])
+        const saving = exportDialog(marks)
+        $('format').value = format
+        const closed = new Promise(resolve =>
+          $('modal').addEventListener('close', resolve, { once: true }))
+        $('form').requestSubmit()
+        await closed
+        await wait(0)
+        const early = !!window.published
+        release()
+        await Promise.all([thumbnails, saving])
+        return [early, reads.length, window.published?.format,
+          window.published?.text.split(dataURL).length - 1]
+      }, format)
+      assert.deepEqual(result, [false, 2, format, 2], format + ' waits for both screenshots without duplicate reads')
+    }
+
+    // Missing images require a decision. A failed read must remain retryable.
+    const exportShot = async format => {
+      await p.evaluate(() => {
+        window.published = null
+        window.saving = exportDialog([{ doc: 'quiz', image: 'e'.repeat(64) + '.png', text: '摘录' }])
+      })
+      await p.selectOption('#format', format)
+      await p.click('#ok')
+    }
+    await p.evaluate(() => {
+      window.readCount = 0
+      window.readShots = () => { window.readCount++; return {} }
+    })
+    await exportShot('json')
+    await p.evaluate(() => window.saving)
+    assert.equal(await p.evaluate(() => window.readCount), 0, 'JSON only needs the file name')
+    assert.equal(await p.evaluate(() => JSON.parse(window.published.text).notes[0].image), 'e'.repeat(64) + '.png')
+    for (const action of ['cancel', 'ok']) {
+      await exportShot('md')
+      await p.waitForFunction(() => $('modal').open && $('heading').textContent.includes('截图'))
+      assert.equal(await p.evaluate(() => window.published), null)
+      await p.click('#' + action)
+      await p.evaluate(() => window.saving)
+      assert.equal(await p.evaluate(() => window.published?.text.includes('摘录') || false), action === 'ok')
+    }
+    await p.evaluate(() => {
+      window.readShots = async files => ({ [files[0]]: (await api('cropWebShot')).dataURL })
+    })
+    await exportShot('html')
+    await p.evaluate(() => window.saving)
+    assert(await p.evaluate(() => window.published.text.includes('data:image/png;base64,')))
 
     assert.deepEqual(errors, [], 'no page errors: ' + errors.join('; '))
     console.log('Unified interactive+annotation & AI inbox passed all checks')

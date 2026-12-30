@@ -66,17 +66,28 @@ function masteryBtnHTML(n) {
 const noteTextHTML = (text) =>
   typeof renderNoteText === 'function' ? renderNoteText(text) : esc(text)
 const shotCache = new Map(),
-  shotPending = new Set()
+  shotPending = new Map()
 async function ensureShots(notes) {
   const files = [
     ...new Set(
       (notes || [])
         .map((n) => n?.image)
-        .filter((f) => f && !shotCache.has(f) && !shotPending.has(f)),
+        .filter((f) => f && !shotCache.has(f)),
     ),
   ]
-  if (!files.length) return
-  files.forEach((f) => shotPending.add(f))
+  if (!files.length) return 0
+  const missing = files.filter((f) => !shotPending.has(f))
+  if (missing.length) {
+    const batch = loadShots(missing).finally(() => {
+      missing.forEach((f) => shotPending.delete(f))
+    })
+    missing.forEach((f) => shotPending.set(f, batch))
+  }
+  // A viewer or exporter must also wait for reads started by the notes panel.
+  await Promise.all(new Set(files.map((f) => shotPending.get(f))))
+  return files.filter((f) => !shotCache.has(f)).length
+}
+async function loadShots(files) {
   try {
     const map = await api('loadShot', { files })
     if (map && typeof map === 'object') {
@@ -92,10 +103,7 @@ async function ensureShots(notes) {
         else if (!book && (view === 'notes' || $('search').value.trim())) home()
       }
     }
-  } catch {
-  } finally {
-    files.forEach((f) => shotPending.delete(f))
-  }
+  } catch {}
 }
 async function captureSelectionShot(n) {
   if (!n) return false

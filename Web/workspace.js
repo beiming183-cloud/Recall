@@ -998,7 +998,6 @@ async function exportDialog(marks, b) {
   render()
   if (!(await task) || handled) return
   try {
-    await ensureShots(marks)
     const fmt = $('format').value,
       scope = $('scope').value
     const extra = {}
@@ -1006,7 +1005,20 @@ async function exportDialog(marks, b) {
       if (b) extra.paths = await api('docPaths', { id: b.id }).catch(() => null)
       if (scope === 'document' && b && b.kind !== 'pdf')
         extra.documentText = ctx?.plainText?.() || ''
+    } else {
+      const missing = await ensureShots(marks)
+      if (missing) {
+        if ($('modal').open) throw Error('有截图未能读取，请稍后重试。')
+        const proceed = await dialog(
+          '有截图未能读取',
+          `有 ${missing} 张截图无法读取。可取消后重试，或继续导出其余内容。`,
+          '继续导出',
+        )
+        if (!proceed) return
+      }
     }
+    if (scope === 'document' && b !== book)
+      throw Error('当前文档已切换，请返回原文档重试。')
     const payload = exportPayload(marks, b, fmt, scope, extra)
     if (await api('publish', payload)) notify('已导出 ' + payload.name)
   } catch (e) {
