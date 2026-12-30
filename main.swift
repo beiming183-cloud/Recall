@@ -305,22 +305,23 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         }
         for old in sorted.dropFirst(keep) { try? fm.removeItem(at:old) }
     }
-    private func archiveInboxFile(_ url:URL, subdir:String, errorText:String?=nil){
+    @discardableResult
+    private func archiveInboxFile(_ url:URL, subdir:String, errorText:String?=nil) -> Bool {
         let dir=inboxDir.appendingPathComponent(subdir)
-        try? fm.createDirectory(at:dir, withIntermediateDirectories:true)
-        let stamp=Int(Date().timeIntervalSince1970)
-        let base=url.deletingPathExtension().lastPathComponent
-        let dst=dir.appendingPathComponent("\(stamp)-\(base).json")
         do {
-            try fm.moveItem(at:url, to:dst)
+            let dst = try ShelfImport.archive(url, in: dir)
+            if let err=errorText, !err.isEmpty {
+                let errURL=dst.deletingPathExtension().appendingPathExtension("error.txt")
+                try? err.data(using:.utf8)?.write(to:errURL, options:.atomic)
+            }
+            pruneArchiveDir(dir, keep:24)
+            return true
         } catch {
-            try? fm.removeItem(at:url)
+            DispatchQueue.main.async { [weak self] in
+                self?.emit("message", ["text":"标注归档失败，请检查收件箱后重试。"])
+            }
+            return false
         }
-        if let err=errorText, !err.isEmpty {
-            let errURL=dir.appendingPathComponent("\(stamp)-\(base).error.txt")
-            try? err.data(using:.utf8)?.write(to:errURL, options:.atomic)
-        }
-        pruneArchiveDir(dir, keep:24)
     }
     private func pdfBoxRect(_ box:Dict, on page:PDFPage)->CGRect? {
         let num:(Any?)->CGFloat? = { ($0 as? NSNumber).map { CGFloat($0.doubleValue) } }
@@ -477,10 +478,9 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
             }
             let reqID=(obj["docId"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
             let reqTitle=(obj["docTitle"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
-            let targetDoc:Dict? = docs.first { ($0["id"] as? String) == reqID && !reqID.isEmpty }
-                ?? docs.first { !reqTitle.isEmpty && ($0["title"] as? String) == reqTitle }
+            let targetDoc = ShelfImport.annotationTarget(obj, in: docs)
             guard let doc=targetDoc, let docID=doc["id"] as? String else {
-                archiveInboxFile(url, subdir:"failed", errorText:"书架中未找到目标文档（docId=\(reqID), docTitle=\(reqTitle)）")
+                archiveInboxFile(url, subdir:"failed", errorText:"无法唯一确定目标文档，请核对 docId（docId=\(reqID), docTitle=\(reqTitle)）")
                 continue
             }
             let kind=doc["kind"] as? String ?? "html"
@@ -531,6 +531,8 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                 }
                 outItems.append(enriched)
             }
+            // A failed move leaves the file pending. Do not apply it on every poll.
+            guard archiveInboxFile(url, subdir:"processed") else { continue }
             resolvedPacks.append([
                 "docId": docID,
                 "kind": kind,
@@ -539,7 +541,6 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                 "file": url.lastPathComponent,
                 "items": outItems
             ])
-            archiveInboxFile(url, subdir:"processed")
         }
         return resolvedPacks
     }
