@@ -917,8 +917,8 @@ async function exportDialog(marks, b) {
     if (promptBtn) {
       promptBtn.onclick = async () => {
         try {
-          await window.flushShelf?.(true)
-          const paths = await api('docPaths', { id: b.id })
+          if (!(await window.flushShelf())) throw Error('书架未能保存，请重试。')
+          const paths = await api('docPaths', { id: b.id, refreshNotes: true })
           const hard = marks.filter((n) => n.mastery === 'hard').length
           const fuzzy = marks.filter((n) => n.mastery === 'fuzzy').length
           const guide =
@@ -934,7 +934,7 @@ async function exportDialog(marks, b) {
             '',
             `请先读取上述笔记 JSON 与原文件，再帮我${guide}`,
           ].join('\n')
-          await copyPlainText(prompt)
+          if (!(await copyPlainText(prompt))) throw Error('未能写入剪贴板，请重试。')
           notify('已复制 AI 协作指令（含真实文件路径与最新笔记 JSON）')
         } catch (e) {
           notify('复制失败 · ' + (e.message || e))

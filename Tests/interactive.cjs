@@ -632,6 +632,41 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     await p.evaluate(() => window.saving)
     assert(await p.evaluate(() => window.published.text.includes('data:image/png;base64,')))
 
+    // An AI instruction promises an up-to-date notes file. Exercise each
+    // failure before allowing a retry, without touching the system clipboard.
+    await p.click('#share')
+    const copies = await p.evaluate(async () => {
+      const bridge = window.webkit.messageHandlers.shelf
+      const post = bridge.postMessage
+      const copy = copyPlainText
+      const results = []
+      let failure, copied
+      bridge.postMessage = async m => {
+        if (failure === 'save' && ['save', 'progress'].includes(m.cmd)) throw Error('写入失败')
+        if (m.cmd !== 'docPaths') return post(m)
+        if (failure === 'sync' && m.refreshNotes) throw Error('同步失败')
+        return { source: '/fixture/doc', notes: '/fixture/notes.json', shotsDir: '/fixture/shots' }
+      }
+      copyPlainText = async text => {
+        if (failure === 'clipboard') return false
+        copied = text
+        return true
+      }
+      try {
+        for (failure of ['save', 'sync', 'clipboard', '']) {
+          copied = ''
+          await document.querySelector('[data-ai="prompt"]').onclick()
+          results.push([copied.includes('/fixture/notes.json'), $('message').textContent.startsWith('已复制')])
+        }
+      } finally {
+        bridge.postMessage = post
+        copyPlainText = copy
+      }
+      return results
+    })
+    assert.deepEqual(copies, [[false, false], [false, false], [false, false], [true, true]])
+    await p.click('#cancel')
+
     assert.deepEqual(errors, [], 'no page errors: ' + errors.join('; '))
     console.log('Unified interactive+annotation & AI inbox passed all checks')
   } finally {

@@ -544,8 +544,11 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
         }
         return resolvedPacks
     }
-    func syncPerDocNotePacks(_ lib:Dict, onlyDocID:String?=nil){
-        guard let docs=lib["docs"] as? [Dict] else { return }
+    @discardableResult
+    func syncPerDocNotePacks(_ lib:Dict, onlyDocID:String?=nil) -> Bool {
+        guard let docs=lib["docs"] as? [Dict] else { return false }
+        var foundTarget = onlyDocID == nil
+        var success = true
         let notes=lib["notes"] as? [Dict] ?? []
         try? fm.createDirectory(at:notesDir, withIntermediateDirectories:true)
         var byDoc=[String:[Dict]]()
@@ -558,6 +561,7 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
             guard let id=d["id"] as? String, id.range(of:"^[a-f0-9]{64}$",options:.regularExpression) != nil else { continue }
             if let target=onlyDocID, target != id { continue }
             if d["removed"] != nil { continue }
+            foundTarget = true
             let docNotes=byDoc[id] ?? []
             let countOf:(String)->Int = { lv in docNotes.filter{ ($0["mastery"] as? String ?? "") == lv }.count }
             let srcURL=books.appendingPathComponent(id)
@@ -619,15 +623,20 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                 ],
                 "notes": mappedNotes
             ]
-            guard let sigData=try? JSONSerialization.data(withJSONObject:body, options:[.sortedKeys]) else { continue }
-            let h=digest(sigData)
-            if onlyDocID == nil && notePackHashes[id] == h && fm.fileExists(atPath:noteURL.path) { continue }
-            var full=body; full["exportedAt"]=nowISO
-            if let pretty=try? JSONSerialization.data(withJSONObject:full, options:[.prettyPrinted,.sortedKeys]) {
-                try? pretty.write(to:noteURL, options:.atomic)
+            do {
+                let sigData = try JSONSerialization.data(withJSONObject:body, options:[.sortedKeys])
+                let h=digest(sigData)
+                if onlyDocID == nil && notePackHashes[id] == h && fm.fileExists(atPath:noteURL.path) { continue }
+                var full=body; full["exportedAt"]=nowISO
+                let pretty = try JSONSerialization.data(withJSONObject:full, options:[.prettyPrinted,.sortedKeys])
+                try pretty.write(to:noteURL, options:.atomic)
                 notePackHashes[id]=h
+            } catch {
+                notePackHashes[id] = nil
+                success = false
             }
         }
+        return foundTarget && success
     }
     func emit(_ kind:String,_ value:Dict){
         web.callAsyncJavaScript("window.nativeAction?.(kind, data)",arguments:["kind":kind,"data":value],in:nil,in:.page,completionHandler:nil)
@@ -1281,11 +1290,18 @@ class Shelf:NSObject, NSApplicationDelegate, WKScriptMessageHandlerWithReply, WK
                 let srcURL=try source(id)
                 let noteURL=notesDir.appendingPathComponent(id+".json")
                 let editable = id != manifest[names[1]]
+                let refreshNotes = m["refreshNotes"] as? Bool == true
                 storage.async { [weak self] in
-                    if let self=self, !fm.fileExists(atPath:noteURL.path),
-                       let raw=try? Data(contentsOf:store),
-                       let lib=try? JSONSerialization.jsonObject(with:raw) as? Dict {
-                        self.syncPerDocNotePacks(lib, onlyDocID:id)
+                    if refreshNotes || !fm.fileExists(atPath:noteURL.path) {
+                        var synced = false
+                        if let self=self, let raw=try? Data(contentsOf:store),
+                           let lib=try? JSONSerialization.jsonObject(with:raw) as? Dict {
+                            synced = self.syncPerDocNotePacks(lib, onlyDocID:id)
+                        }
+                        if refreshNotes && !synced {
+                            DispatchQueue.main.async { replyHandler(nil, "未能同步最新笔记，请检查磁盘后重试。") }
+                            return
+                        }
                     }
                     DispatchQueue.main.async {
                         replyHandler([
