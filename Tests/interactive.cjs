@@ -225,6 +225,13 @@ const plainHTML = `<!doctype html><html><head><meta charset="utf-8"><title>纯�
     assert.equal(await p.evaluate(() => book.id), 'plain')
     await p.click('#back')
 
+    // A pasted note may put the explanation before the actual local path.
+    // The shelf should still offer path import instead of silently ignoring it.
+    const prefixedPath = '资料位置：\n/Users/demo/deep/dir/纯静态页.html'
+    assert(await pastePath(prefixedPath), 'scan all pasted lines for a local path')
+    assert.equal(await p.inputValue('#pathInput'), prefixedPath)
+    await p.click('#cancel')
+
     // Native drops arriving during the path dialog must wait, then open once.
     await p.click('#addPath')
     await p.evaluate(() => window.addImportedBooks([

@@ -1207,22 +1207,22 @@ async function acceptImport(items, external) {
 }
 $('add').onclick = async () => window.addImportedBooks(await api('import'))
 function looksLikeFilePath(raw) {
-  const line = String(raw || '')
-    .trim()
+  return String(raw || '')
     .split(/\r?\n/)
-    .find((s) => s.trim())
-  if (!line) return false
-  let cleaned = line
-    .trim()
-    .replace(/^[-*•]\s+/, '')
-    .replace(/^\[[^\]]*\]\((.*)\)$/, '$1')
-    .trim()
-  while (/^(?:<.*>|(['"`]).*\1)$/.test(cleaned))
-    cleaned = cleaned.slice(1, -1).trim()
-  return (
-    /^(?:\/|~\/|file:\/\/)/i.test(cleaned) &&
-    /\.(?:html?|pdf|docx|pptx?|md|markdown|txt)$/i.test(cleaned)
-  )
+    .some((line) => {
+      let cleaned = line
+        .trim()
+        .replace(/^[-*•]\s+/, '')
+        .replace(/^\[[^\]]*\]\((.*)\)$/, '$1')
+        .trim()
+      if (!cleaned) return false
+      while (/^(?:<.*>|(['"`]).*\1)$/.test(cleaned))
+        cleaned = cleaned.slice(1, -1).trim()
+      return (
+        /^(?:\/|~\/|file:\/\/)/i.test(cleaned) &&
+        /\.(?:html?|pdf|docx|pptx?|md|markdown|txt)$/i.test(cleaned)
+      )
+    })
 }
 async function openPathImport(prefill = '') {
   if ($('modal').open) return
